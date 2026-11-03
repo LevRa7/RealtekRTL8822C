@@ -5,48 +5,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "RtwWpaCapabilities.hpp"
+#include "RTL8822CUserClientShared.h"
+
+static_assert(static_cast<int>(RtwBssSecurityOpen) == kRTL8822CScanSecurityOpen &&
+              static_cast<int>(RtwBssSecurityWpa) == kRTL8822CScanSecurityWpa &&
+              static_cast<int>(RtwBssSecurityWpa2) == kRTL8822CScanSecurityWpa2 &&
+              static_cast<int>(RtwBssSecurityUnsupported) ==
+                  kRTL8822CScanSecurityUnsupported,
+              "BSS parser and snapshot security values must agree");
 
 static uint16_t readBe16(const uint8_t* value) {
     return static_cast<uint16_t>((static_cast<uint16_t>(value[0]) << 8) |
                                  value[1]);
 }
 
-static bool isSuite(const uint8_t* suite, uint8_t type) {
-    return suite[0] == 0x00 && suite[1] == 0x0f &&
-           suite[2] == 0xac && suite[3] == type;
-}
-
 static bool acceptsWpa2PskCcmp(const std::vector<uint8_t>& ie) {
-    if (ie.size() < 20 || ie.size() > 64 || ie[0] != 48 ||
-        static_cast<size_t>(ie[1]) + 2 != ie.size()) return false;
-    const uint8_t* body = ie.data() + 2;
-    size_t left = ie.size() - 2;
-    if (left < 2 || body[0] != 1 || body[1] != 0) return false;
-    body += 2; left -= 2;
-    if (left < 4 || !isSuite(body, 4)) return false;
-    body += 4; left -= 4;
-    if (left < 2) return false;
-    uint16_t pairwiseCount = static_cast<uint16_t>(body[0] | (body[1] << 8));
-    body += 2; left -= 2;
-    if (pairwiseCount == 0 || static_cast<size_t>(pairwiseCount) > left / 4)
-        return false;
-    bool pairwiseCcmp = false;
-    for (uint16_t i = 0; i < pairwiseCount; i++)
-        pairwiseCcmp = pairwiseCcmp || isSuite(body + i * 4, 4);
-    body += static_cast<size_t>(pairwiseCount) * 4;
-    left -= static_cast<size_t>(pairwiseCount) * 4;
-    if (left < 2) return false;
-    uint16_t akmCount = static_cast<uint16_t>(body[0] | (body[1] << 8));
-    body += 2; left -= 2;
-    if (akmCount == 0 || static_cast<size_t>(akmCount) > left / 4) return false;
-    bool psk = false;
-    for (uint16_t i = 0; i < akmCount; i++)
-        psk = psk || isSuite(body + i * 4, 2);
-    body += static_cast<size_t>(akmCount) * 4;
-    left -= static_cast<size_t>(akmCount) * 4;
-    uint16_t capabilities = left >= 2 ?
-        static_cast<uint16_t>(body[0] | (body[1] << 8)) : 0;
-    return pairwiseCcmp && psk && !(capabilities & (1U << 6));
+    RtwWpaCapabilities caps = {};
+    return rtwParseRsnCapabilities(ie.data(), ie.size(), &caps) && caps.rsnValid;
 }
 
 enum class EapolKind { Invalid, Message1, Message3, GroupMessage1 };
@@ -85,6 +61,79 @@ static std::vector<uint8_t> validRsn() {
             0,0};
 }
 
+static void testRsnCapabilities() {
+    std::vector<uint8_t> rsn = validRsn();
+    assert(acceptsWpa2PskCcmp(rsn));
+    rsn.resize(20); // RSN capabilities are optional.
+    rsn[1] = 18;
+    assert(acceptsWpa2PskCcmp(rsn));
+
+    for (size_t length = 0; length < 20; length++) {
+        rsn = validRsn();
+        rsn.resize(length);
+        if (length >= 2) rsn[1] = static_cast<uint8_t>(length - 2);
+        assert(!acceptsWpa2PskCcmp(rsn));
+    }
+    for (size_t index : {size_t(7), size_t(13), size_t(19)}) {
+        rsn = validRsn();
+        rsn[index] = index == 19 ? 1 : 2; // Enterprise, group/pairwise TKIP.
+        RtwWpaCapabilities caps = {};
+        assert(rtwParseRsnCapabilities(rsn.data(), rsn.size(), &caps));
+        assert(!caps.rsnValid);
+        assert(rtwClassifyBssSecurity(true, true, false, caps) ==
+               RtwBssSecurityUnsupported);
+    }
+    rsn = validRsn();
+    rsn[8] = 0; // Empty pairwise list.
+    assert(!acceptsWpa2PskCcmp(rsn));
+    rsn = validRsn();
+    rsn[14] = 0xff; // Oversized AKM list.
+    assert(!acceptsWpa2PskCcmp(rsn));
+    rsn = validRsn();
+    rsn[20] = 0x80; // PMF capable without requiring it.
+    assert(acceptsWpa2PskCcmp(rsn));
+    rsn[20] |= 0x40;
+    assert(!acceptsWpa2PskCcmp(rsn));
+    rsn = validRsn();
+    rsn[14] = 2; // PSK + SAE transition mode, PMF optional.
+    rsn.insert(rsn.begin() + 20, {0x00, 0x0f, 0xac, 0x08});
+    rsn[1] = static_cast<uint8_t>(rsn.size() - 2);
+    assert(acceptsWpa2PskCcmp(rsn));
+
+    // Exercise every optional-tail boundary with consistent outer IE lengths.
+    rsn = validRsn();
+    rsn.insert(rsn.end(), {1, 0}); // One PMKID.
+    rsn.resize(rsn.size() + 16, 0);
+    rsn.insert(rsn.end(), {0x00, 0x0f, 0xac, 0x06});
+    const std::vector<uint8_t> full = rsn;
+    for (size_t length = 20; length <= full.size(); length++) {
+        rsn.assign(full.begin(), full.begin() + length);
+        rsn[1] = static_cast<uint8_t>(length - 2);
+        assert(acceptsWpa2PskCcmp(rsn) ==
+               (length == 20 || length == 22 || length == 40 || length == 44));
+    }
+    rsn = validRsn();
+    rsn.insert(rsn.end(), {0, 0, 0x00, 0x0f, 0xac, 0x06});
+    rsn[1] = static_cast<uint8_t>(rsn.size() - 2);
+    assert(acceptsWpa2PskCcmp(rsn));
+    rsn.push_back(0); // No defined field after group management cipher.
+    rsn[1]++;
+    assert(!acceptsWpa2PskCcmp(rsn));
+
+    RtwWpaCapabilities caps = {};
+    rsn = validRsn();
+    assert(rtwParseRsnCapabilities(rsn.data(), rsn.size(), &caps));
+    assert(caps.rsnValid);
+    assert(!rtwParseRsnCapabilities(nullptr, 0, &caps));
+    assert(!caps.rsnValid && !caps.rsnPskCcmp && !caps.rsnGroupCcmp);
+    assert(!rtwParseRsnCapabilities(rsn.data(), rsn.size(), nullptr));
+    assert(rtwClassifyBssSecurity(false, false, false, caps) == RtwBssSecurityOpen);
+    assert(rtwClassifyBssSecurity(true, false, false, caps) == RtwBssSecurityUnsupported);
+    assert(rtwClassifyBssSecurity(false, false, true, caps) == RtwBssSecurityUnsupported);
+    // An oversized IE is present but cannot be stored by the BSS cache.
+    assert(rtwClassifyBssSecurity(false, true, false, caps) == RtwBssSecurityUnsupported);
+}
+
 static std::vector<uint8_t> eapolWith(uint16_t keyInfo) {
     std::vector<uint8_t> frame(99, 0);
     frame[0] = 2;
@@ -98,6 +147,7 @@ static std::vector<uint8_t> eapolWith(uint16_t keyInfo) {
 }
 
 int main() {
+    testRsnCapabilities();
     std::vector<uint8_t> rsn = validRsn();
     assert(acceptsWpa2PskCcmp(rsn));
     rsn.pop_back();
@@ -135,5 +185,21 @@ int main() {
     assert(!acceptPn(lastPn, 1));
     assert(!acceptPn(lastPn, 0));
     assert(acceptPn(lastPn, 2));
+
+    std::vector<uint8_t> mixed = validRsn();
+    const uint8_t wpa[] = {221, 22, 0x00,0x50,0xf2,0x01, 1,0,
+                           0x00,0x50,0xf2,0x02, 1,0,
+                           0x00,0x50,0xf2,0x02, 1,0,
+                           0x00,0x50,0xf2,0x02};
+    RtwWpaCapabilities mixedCaps = rtwChooseWpaCapabilities(
+        mixed.data(), mixed.size(), wpa, sizeof(wpa));
+    assert(mixedCaps.hasRsn && mixedCaps.hasWpa && mixedCaps.rsnValid);
+    assert(rtwClassifyBssSecurity(true, true, true, mixedCaps) == RtwBssSecurityWpa2);
+    mixed[19] = 8; // SAE is present as the only AKM.
+    mixedCaps = rtwChooseWpaCapabilities(mixed.data(), mixed.size(),
+                                         wpa, sizeof(wpa));
+    assert(mixedCaps.hasRsn && mixedCaps.hasWpa && !mixedCaps.rsnValid);
+    assert(!rtwParseRsnCapabilities(mixed.data(), mixed.size() - 1,
+                                     &mixedCaps));
     return 0;
 }

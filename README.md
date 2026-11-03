@@ -1,7 +1,7 @@
 # RealtekRTL8822C
 
 RealtekRTL8822C is an x86_64 macOS PCIe driver for the Realtek RTL8822CE
-(`10ec:c822`). Version `0.0.5` is the current release.
+(`10ec:c822`). Version `0.0.6` is the current development release.
 
 The driver is implemented as an `IOEthernetController` with a native menu bar
 application, `RealtekRTL8822CMenu`, and the companion command-line utility
@@ -33,18 +33,22 @@ Hardware-confirmed functionality includes:
   credential recovery, and native link notifications;
 - separate diagnostic Debug and log-free Release profiles.
 
-The final v0.0.5 Debug and Release profiles have been tested on the reference
-system under macOS 14 and macOS 15 through scanning, WPA2 traffic, sustained
-load, reconnect, and lifecycle operation without finding a driver failure.
-This remains a reference-system confirmation, not a universal compatibility
-claim for every RTL8822CE configuration or macOS version.
+Both Debug and Release profiles have been validated on the reference system
+under macOS 14 and macOS 15 across 2.4 GHz HT20 and 5 GHz VHT80 links,
+scanning, WPA2 traffic, sustained load, connected off-channel scanning,
+reconnect, and lifecycle operation; see
+[hardware acceptance](docs/HARDWARE_ACCEPTANCE.md). This remains a
+reference-system confirmation, not a universal compatibility claim for every
+RTL8822CE configuration or macOS version.
 
 ## Channel policy and limitations
 
 5 GHz transmission is limited to FCC/US non-DFS channels 36/40/44/48 and
 149/153/157/161/165 and requires valid board-specific EFUSE power data. The
-driver does not derive a regulatory domain from macOS; users are responsible
-for operating only on channels legal in their location.
+menu app and CLI pass the macOS Language & Region country code to the driver as
+a policy input. This handoff does not verify physical location or alter the
+current transmit limits. Users remain responsible for selecting their actual
+region; DFS channels are receive-only and DFS transmission remains disabled.
 
 The following are not supported:
 
@@ -118,14 +122,14 @@ under `build/package/`.
 `make package` creates the complete maintainer archive, two kext-only GitHub
 Release assets, and the menu application asset:
 
-- `build/package/RealtekRTL8822C-0.0.5-Release.zip`;
-- `build/package/RealtekRTL8822C-0.0.5-Debug.zip`;
-- `build/package/RealtekRTL8822CMenu-0.0.5.zip`.
+- `build/package/RealtekRTL8822C-0.0.6-Release.zip`;
+- `build/package/RealtekRTL8822C-0.0.6-Debug.zip`;
+- `build/package/RealtekRTL8822CMenu-0.0.6.zip`.
 
 The Release driver archive contains only `RealtekRTL8822C.kext`. The Debug
 archive contains the Debug kext and matching Debug `rtl8822cctl`, so a failed
 startup report can be collected without compiling the project. The application
-archive contains only `RealtekRTL8822CMenu.app` and is a normal v0.0.5 release
+archive contains only `RealtekRTL8822CMenu.app` and is a v0.0.6 development
 download alongside the two driver archives.
 `make package-local` creates the complete locally named test archive. None of
 these commands installs anything.
@@ -135,7 +139,7 @@ these commands installs anything.
 Launch `RealtekRTL8822CMenu.app` for menu bar scanning, connection,
 disconnect, and Wi-Fi on/off control. WPA2 credentials are stored in the user
 Keychain. Driver commands use a narrow local-user `IOUserClient` and do not
-require `sudo` with the v0.0.5 kext.
+require `sudo`.
 
 If initialization fails, the app and `rtl8822cctl availability` report that
 state separately from an unloaded kext. `rtl8822cctl report` then reads the
@@ -152,7 +156,7 @@ password without echoing it or placing it in shell history. See the
 
 - [Roadmap](ROADMAP.md)
 - [Changelog](CHANGELOG.md)
-- [v0.0.5 release notes](RELEASE_NOTES.md)
+- [Release notes](RELEASE_NOTES.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)

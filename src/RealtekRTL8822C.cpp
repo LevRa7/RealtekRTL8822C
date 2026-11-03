@@ -44,9 +44,15 @@
 #include <net/if.h>
 #include <sys/kpi_mbuf.h>
 #include <libkern/crypto/rand.h>
+#include <libkern/OSAtomic.h>
 
 #include "RtwWpaCrypto.hpp"
+#include "RtwWpaCapabilities.hpp"
+#include "RtwFirmwareProtocol.hpp"
 #include "RTL8822CUserClientShared.h"
+#include "RTL8822CScanController.hpp"
+#include "RTL8822CMgmtQueue.hpp"
+#include "RtwRegulatoryPolicy.hpp"
 
 #ifndef RTW_DEBUG
 #define RTW_DEBUG 0
@@ -228,6 +234,8 @@ private:
                                   IOExternalMethodArguments* arguments);
     static IOReturn scanSnapshotAction(OSObject* target, void* reference,
                                        IOExternalMethodArguments* arguments);
+    static IOReturn setSystemRegionAction(OSObject* target, void* reference,
+                                          IOExternalMethodArguments* arguments);
 
 public:
     bool start(IOService* provider) override;
@@ -287,6 +295,7 @@ private:
     UInt32 beqLastHwRp;
     UInt32 beqOutstanding;
     bool beqQueueStalled;
+    bool scanOutputPaused;
     // outputPacket() and the interrupt event source can run independently.
     // This lock protects the BEQ software indices and the descriptor-to-doorbell
     // transaction; it must never cover setProperty(), queue control, or sleeps.
@@ -304,7 +313,8 @@ private:
     IOBufferMemoryDescriptor* mgmtPayloadDesc;
     IODMACommand* mgmtPayloadDmaCmd;
     addr64_t mgmtPayloadPhysAddr;
-    UInt32 mgmtWp;
+    RTL8822CMgmtQueue mgmtQueue;
+    IOSimpleLock* mgmtLock;
     IODMACommand* rxBufferDmaCmd;
     UInt8* rxBufferVirtAddr;
     UInt32 rxRp;
@@ -365,7 +375,11 @@ private:
     IOReturn setInterfaceEnabledGated(bool enabled);
     IOReturn setUserInterfaceEnabledGated(bool enabled);
     IOReturn executeUserClientCommand(const RTL8822CUserClientCommand& command);
-    IOReturn copyUserClientScanSnapshot(RTL8822CUserClientScanSnapshot* snapshot);
+    IOReturn updateSystemRegion(const RTL8822CUserClientRegion& region);
+    static IOReturn updateSystemRegionAction(void* target, void* region,
+                                             void*, void*, void*);
+    IOReturn copyUserClientScanSnapshot(RTL8822CUserClientScanSnapshot* snapshot,
+                                       UInt32 version);
     static IOReturn copyUserClientScanSnapshotAction(void* target, void* snapshot,
                                                       void*, void*, void*);
     void reconcileInterfaceStateFromBsd();
@@ -386,6 +400,10 @@ private:
         UInt8 security_mode;
         UInt8 rsn_ie_len;
         UInt8 rsn_ie[64];
+        UInt8 wpa_ie_len;
+        UInt8 wpa_ie[64];
+        bool has_rsn_ie;
+        bool has_wpa_ie;
         UInt16 ht_cap_info;
         UInt8 ht_ampdu_params;
         UInt8 ht_mcs0;
@@ -413,7 +431,7 @@ private:
     int debugTxerrCount;
     int debugTxfovwCount;
     int debugC2hRxCount;
-    int txSeqNum;
+    volatile UInt32 txSeqNum;
     UInt16 dataSeqNum;
     int debugMgntdokCount;
     int debugBcndmaintCount;
@@ -425,7 +443,6 @@ private:
     int debugDataRxDelivered;
     int debugDataRxRejected;
     char debugOutputLastDrop[64];
-    UInt32 mgmtRp;
     int connStateCounter;
     uint64_t connStateStartTime;
     bool targetSupportsCck;
@@ -496,9 +513,10 @@ private:
     uint64_t lastSignalPublishTime;
 
     enum RTL8822CSecurityMode {
-        SECURITY_OPEN = 0,
-        SECURITY_WPA = 1,
-        SECURITY_WPA2 = 2
+        SECURITY_OPEN = kRTL8822CScanSecurityOpen,
+        SECURITY_WPA = kRTL8822CScanSecurityWpa,
+        SECURITY_WPA2 = kRTL8822CScanSecurityWpa2,
+        SECURITY_UNSUPPORTED = kRTL8822CScanSecurityUnsupported
     };
     RTL8822CSecurityMode targetSecurityMode;
     bool portAuthorized;
@@ -609,12 +627,17 @@ private:
     mbuf_t takeRxPacket();
     void rxPacketPoolTimerFired(OSObject* owner, IOTimerEventSource* sender);
 
-    bool transmitWifiFrame(const UInt8* frame, UInt32 len, UInt8 qsel);
+    using MgmtSubmitResult = RTL8822CMgmtQueue::SubmitResult;
+    MgmtSubmitResult submitManagementFrame(const UInt8* frame, UInt32 len);
+    UInt8 nextReportSequence();
+    bool managementQueueEmpty();
+    void resetMgmtQueueAccounting();
     bool sendProbeRequest(const char* ssid = nullptr);
     bool startConnectedScan();
     void connectedScanTimerFired(OSObject* owner, IOTimerEventSource* sender);
     void advanceConnectedScan(IOTimerEventSource* sender);
-    void finishConnectedScan(bool cancelled, const char* reason, bool restoreHome);
+    void finishConnectedScan(bool cancelled, const char* reason, bool restoreHome,
+                             bool resumeOutput = true);
     bool restoreConnectedScanHome();
     void clearPendingConnect();
     IOReturn runPendingConnect();
@@ -712,6 +735,9 @@ private:
 #endif
     UInt16 h2cSeq;
     UInt8 lastBoxNum;
+    bool scanFirmwareNotifyActive;
+    UInt8 scanDensity;
+    bool scanDensityValid;
     bool readEfuse();
     bool initMac();
     bool initPhy();
@@ -810,6 +836,10 @@ private:
 
     // Country code
     UInt8 countryCode[APPLE80211_MAX_CC_LEN];
+    char systemRegionCode[3];
+    bool systemRegionReceived;
+    RtwRegulatoryPolicy::CountryProfile systemRegionProfile;
+    RtwRegulatoryPolicy::LookupResult systemRegionLookup;
 
     // Scan results ring buffer
     static const int MAX_SCAN_RESULTS = 32;
@@ -884,24 +914,37 @@ private:
     bool debugRxPpduBwValid[4];
     UInt8 debugRxLastRate;
     UInt8 debugRxLastBw;
-    UInt32 connectedScanIndex;
-    UInt32 connectedScanEndIndex;
     UInt32 connectedScanOriginalRcr;
     UInt32 connectedScanHomePrimary;
     UInt32 connectedScanHomeCenter;
     UInt8 connectedScanHomeBandwidth;
     UInt8 connectedScanHomePrimaryIndex;
-    UInt8 connectedScanPhase;
-    UInt8 connectedScanDrainRetries;
-    bool scanHasHome;
-    UInt32 scanProbeRequests;
-    UInt32 scanProbeFailures;
-    UInt32 scanPassiveDwells;
+    bool scanHardwareActive;
+    bool scanHardwareClosureUnknown;
+    bool scanFirmwareFinishPending;
+    UInt8 scanFirmwareFinishPolls;
+    bool scanFinishPending;
+    bool scanFinishCancelled;
+    bool scanFinishRestoreHome;
+    bool scanFinishResumeOutput;
+    char scanFinishReason[64];
+    UInt32 scanSavedRcr;
+    UInt32 scanSavedDigi;
+    RTL8822CScanController scanController;
+    RTL8822CScanController::Channel scanControllerChannels[kRtwScanChannelCount];
+    RTL8822CScanController::Channel scanDirectedChannels[4];
+    UInt8 scanDirectedChannelCount;
     char scanDirectedSsid[33];
     UInt8 scanDirectedChannel;
+    char lastDirectedScanSsid[33];
+    uint64_t lastDirectedScanCompletedTime;
     bool pendingConnectValid;
     char pendingConnectSsid[33];
     char pendingConnectPassword[65];
+
+    int selectBestBssForSsid(const char* ssid, uint64_t now = 0,
+                             int* fallbackIdx = nullptr) const;
+    UInt8 buildDirectedScanChannels(const char* ssid, uint64_t now);
 
     // Channel switching
     bool setChannelHw(UInt32 channel, UInt32 flags, UInt8 bandwidth = 0,
@@ -910,6 +953,23 @@ private:
     UInt32 programChannelRf(UInt32 rfReg18A, UInt32 rfReg18B, UInt32 rfRxbb);
     bool configure5GTxPower(UInt32 primaryChannel, UInt32 centerChannel,
                             UInt8 bandwidth, bool publishDiagnostics = true);
+    bool enterScanHardware(bool connected);
+    void resetScanAfterPowerOff(bool hardwareReset);
+    RTL8822CScanController::LeaveResult leaveScanHardware(bool completed);
+    RTL8822CScanController::LeaveResult pollScanHardwareLeave();
+    static bool scanControllerEnter(void* context,
+                                    RTL8822CScanController::Mode mode);
+    static RTL8822CScanController::DrainResult scanControllerDrain(void* context);
+    static bool scanControllerTune(void* context,
+                                   const RTL8822CScanController::Channel& channel);
+    static bool scanControllerProbe(void* context);
+    static bool scanControllerRestoreHome(void* context);
+    static RTL8822CScanController::LeaveResult scanControllerLeave(void* context,
+                                                                     bool completed);
+    static RTL8822CScanController::LeaveResult scanControllerPollLeave(void* context);
+    static void scanTransportPause(void* context, bool paused);
+    bool scanControllerTuneChannel(const RTL8822CScanController::Channel& channel);
+    bool sendScanFirmwareNotify(bool start);
 
 public:
     virtual bool init(OSDictionary* dictionary = 0) override;
@@ -998,6 +1058,23 @@ IOReturn RealtekRTL8822CUserClient::commandAction(
     return client->owner->executeUserClientCommand(*command);
 }
 
+IOReturn RealtekRTL8822CUserClient::setSystemRegionAction(
+    OSObject* target, void*, IOExternalMethodArguments* arguments) {
+    RealtekRTL8822CUserClient* client =
+        OSDynamicCast(RealtekRTL8822CUserClient, target);
+    if (!client || !client->owner || !arguments ||
+        !arguments->structureInput ||
+        arguments->structureInputSize != sizeof(RTL8822CUserClientRegion)) {
+        return kIOReturnBadArgument;
+    }
+
+    const RTL8822CUserClientRegion* region =
+        static_cast<const RTL8822CUserClientRegion*>(arguments->structureInput);
+    if (!RTL8822CUserClientRegionIsValid(region))
+        return kIOReturnBadArgument;
+    return client->owner->updateSystemRegion(*region);
+}
+
 IOReturn RealtekRTL8822CUserClient::scanSnapshotAction(
     OSObject* target, void*, IOExternalMethodArguments* arguments) {
     RealtekRTL8822CUserClient* client =
@@ -1008,7 +1085,9 @@ IOReturn RealtekRTL8822CUserClient::scanSnapshotAction(
         return kIOReturnBadArgument;
     }
     return client->owner->copyUserClientScanSnapshot(
-        static_cast<RTL8822CUserClientScanSnapshot*>(arguments->structureOutput));
+        static_cast<RTL8822CUserClientScanSnapshot*>(arguments->structureOutput),
+        arguments->selector == kRTL8822CUserClientSelectorScanSnapshotV3 ?
+            RTL8822C_SCAN_SNAPSHOT_VERSION : RTL8822C_USER_CLIENT_PROTOCOL_VERSION);
 }
 
 IOReturn RealtekRTL8822CUserClient::externalMethod(
@@ -1019,7 +1098,11 @@ IOReturn RealtekRTL8822CUserClient::externalMethod(
         { &RealtekRTL8822CUserClient::commandAction, 0,
           sizeof(RTL8822CUserClientCommand), 0, 0 },
         { &RealtekRTL8822CUserClient::scanSnapshotAction, 0, 0, 0,
-          sizeof(RTL8822CUserClientScanSnapshot) }
+          sizeof(RTL8822CUserClientScanSnapshot) },
+        { &RealtekRTL8822CUserClient::scanSnapshotAction, 0, 0, 0,
+          sizeof(RTL8822CUserClientScanSnapshot) },
+        { &RealtekRTL8822CUserClient::setSystemRegionAction, 0,
+          sizeof(RTL8822CUserClientRegion), 0, 0 }
     };
 
     if (selector >= kRTL8822CUserClientSelectorCount) {
@@ -1032,14 +1115,14 @@ IOReturn RealtekRTL8822CUserClient::externalMethod(
 }
 
 IOReturn RealtekRTL8822C::copyUserClientScanSnapshotAction(
-    void* target, void* snapshot, void*, void*, void*) {
+    void* target, void* snapshot, void* version, void*, void*) {
     RealtekRTL8822C* controller = static_cast<RealtekRTL8822C*>(target);
     RTL8822CUserClientScanSnapshot* output =
         static_cast<RTL8822CUserClientScanSnapshot*>(snapshot);
     if (!controller || !output) return kIOReturnBadArgument;
 
     memset(output, 0, sizeof(*output));
-    output->version = RTL8822C_USER_CLIENT_PROTOCOL_VERSION;
+    output->version = static_cast<UInt32>(reinterpret_cast<uintptr_t>(version));
     output->generation = controller->scanResultsGeneration;
     output->count = controller->customScanResultsCount < 0 ? 0U :
         static_cast<UInt32>(controller->customScanResultsCount);
@@ -1054,7 +1137,9 @@ IOReturn RealtekRTL8822C::copyUserClientScanSnapshotAction(
         RTL8822CUserClientScanEntry& entry = output->entries[index];
         memcpy(entry.bssid, source.bssid, sizeof(entry.bssid));
         entry.ssidLength = source.hidden ? 0 : source.ssidLength;
-        entry.securityMode = source.security_mode;
+        entry.securityMode = RTL8822CScanSecurityForSnapshot(
+            source.security_mode, source.is_secure, source.has_rsn_ie,
+            output->version);
         entry.rssi = source.rssi;
         entry.primaryChannel = source.channel > 0 ?
             static_cast<UInt16>(source.channel) : 0;
@@ -1062,16 +1147,19 @@ IOReturn RealtekRTL8822C::copyUserClientScanSnapshotAction(
             source.vht_center_segment0 : entry.primaryChannel;
         entry.bandwidth = source.vht_channel_width != 0 ? 80U :
             ((source.ht_operation_info & 0x03U) != 0 ? 40U : 20U);
-        entry.flags = (source.hidden ? kRTL8822CScanEntryHidden : 0U) |
-            (source.is_secure ? kRTL8822CScanEntrySecure : 0U) |
+        UInt32 entryFlags = (source.hidden ? kRTL8822CScanEntryHidden : 0U) |
+            (entry.securityMode != SECURITY_OPEN ? kRTL8822CScanEntrySecure : 0U) |
             (source.supports_cck ? kRTL8822CScanEntryCck : 0U) |
             (source.supports_ht ? kRTL8822CScanEntryHt : 0U) |
             (source.supports_vht ? kRTL8822CScanEntryVht : 0U) |
             (source.supports_wmm ? kRTL8822CScanEntryWmm : 0U) |
-            (rtwChannelCanTransmit(source.channel) ?
+            (rtwChannelCanTransmit(source.channel) &&
+             (source.security_mode == SECURITY_WPA2 ||
+              (source.security_mode == SECURITY_OPEN && !source.is_secure)) ?
                 kRTL8822CScanEntryConnectable : 0U) |
             (rtwChannelRequiresDfs(source.channel) ?
                 kRTL8822CScanEntryDfsRequired : 0U);
+        entry.flags = static_cast<UInt8>(entryFlags);
         if (!source.hidden && source.ssidLength > 0)
             memcpy(entry.ssid, source.ssid, source.ssidLength);
         if (source.last_seen_time != 0 && now >= source.last_seen_time) {
@@ -1086,11 +1174,77 @@ IOReturn RealtekRTL8822C::copyUserClientScanSnapshotAction(
 }
 
 IOReturn RealtekRTL8822C::copyUserClientScanSnapshot(
-    RTL8822CUserClientScanSnapshot* snapshot) {
-    if (!snapshot) return kIOReturnBadArgument;
+    RTL8822CUserClientScanSnapshot* snapshot, UInt32 version) {
+    if (!snapshot || (version != RTL8822C_USER_CLIENT_PROTOCOL_VERSION &&
+                      version != RTL8822C_SCAN_SNAPSHOT_VERSION))
+        return kIOReturnBadArgument;
     return executeCommand(this,
                           &RealtekRTL8822C::copyUserClientScanSnapshotAction,
-                          this, snapshot);
+                          this, snapshot,
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(version)));
+}
+
+IOReturn RealtekRTL8822C::updateSystemRegionAction(
+    void* target, void* region, void*, void*, void*) {
+    RealtekRTL8822C* controller = static_cast<RealtekRTL8822C*>(target);
+    const RTL8822CUserClientRegion* input =
+        static_cast<const RTL8822CUserClientRegion*>(region);
+    if (!controller || !input || !RTL8822CUserClientRegionIsValid(input))
+        return kIOReturnBadArgument;
+
+    controller->systemRegionCode[0] = input->alpha2[0];
+    controller->systemRegionCode[1] = input->alpha2[1];
+    controller->systemRegionCode[2] = '\0';
+    controller->systemRegionReceived = true;
+    controller->systemRegionLookup = RtwRegulatoryPolicy::lookupCountry(
+        controller->systemRegionCode, &controller->systemRegionProfile);
+
+    const char* lookupName =
+        controller->systemRegionLookup == RtwRegulatoryPolicy::LookupResult::Supported ?
+            "supported" : "unsupported";
+    const char* power2Name = "unknown";
+    const char* power5Name = "unknown";
+    const char* dfsName = "unset";
+    switch (controller->systemRegionProfile.powerDomain2GHz) {
+        case RtwRegulatoryPolicy::PowerDomain::Fcc: power2Name = "fcc"; break;
+        case RtwRegulatoryPolicy::PowerDomain::IndustryCanada: power2Name = "ic"; break;
+        case RtwRegulatoryPolicy::PowerDomain::Etsi: power2Name = "etsi"; break;
+        case RtwRegulatoryPolicy::PowerDomain::UnitedKingdom: power2Name = "uk"; break;
+        case RtwRegulatoryPolicy::PowerDomain::JapanMkk: power2Name = "mkk"; break;
+        case RtwRegulatoryPolicy::PowerDomain::Unknown: break;
+    }
+    switch (controller->systemRegionProfile.powerDomain5GHz) {
+        case RtwRegulatoryPolicy::PowerDomain::Fcc: power5Name = "fcc"; break;
+        case RtwRegulatoryPolicy::PowerDomain::IndustryCanada: power5Name = "ic"; break;
+        case RtwRegulatoryPolicy::PowerDomain::Etsi: power5Name = "etsi"; break;
+        case RtwRegulatoryPolicy::PowerDomain::UnitedKingdom: power5Name = "uk"; break;
+        case RtwRegulatoryPolicy::PowerDomain::JapanMkk: power5Name = "mkk"; break;
+        case RtwRegulatoryPolicy::PowerDomain::Unknown: break;
+    }
+    switch (controller->systemRegionProfile.dfsRegion) {
+        case RtwRegulatoryPolicy::DfsRegion::Fcc: dfsName = "fcc"; break;
+        case RtwRegulatoryPolicy::DfsRegion::Etsi: dfsName = "etsi"; break;
+        case RtwRegulatoryPolicy::DfsRegion::Japan: dfsName = "jp"; break;
+        case RtwRegulatoryPolicy::DfsRegion::Unset: break;
+    }
+
+    controller->setProperty("SystemRegionCode", controller->systemRegionCode);
+    controller->setProperty("SystemRegionReceived",
+                            controller->systemRegionReceived);
+    controller->setProperty("SystemRegionPolicy", lookupName);
+    controller->setProperty("SystemRegionPowerDomain2GHz", power2Name);
+    controller->setProperty("SystemRegionPowerDomain5GHz", power5Name);
+    controller->setProperty("SystemRegionDfsRegion", dfsName);
+    controller->setProperty("DFSChannelTxEnabled", false);
+    return kIOReturnSuccess;
+}
+
+IOReturn RealtekRTL8822C::updateSystemRegion(
+    const RTL8822CUserClientRegion& region) {
+    if (!RTL8822CUserClientRegionIsValid(&region))
+        return kIOReturnBadArgument;
+    return executeCommand(this, &RealtekRTL8822C::updateSystemRegionAction,
+                          this, const_cast<RTL8822CUserClientRegion*>(&region));
 }
 
 IOReturn RealtekRTL8822C::newUserClient(task_t owningTask, void* securityID,
@@ -1233,11 +1387,19 @@ bool RealtekRTL8822C::init(OSDictionary* dictionary) {
     lifecycleResumeFailures = 0;
     lifecycleCamClearCount = 0;
     beqDesc = nullptr; beqDmaCmd = nullptr; beqPayloadDesc = nullptr; beqPayloadDmaCmd = nullptr;
-    beqWp = 0; beqRp = 0; beqLastHwRp = 0; beqOutstanding = 0; beqQueueStalled = false;
+    beqWp = 0; beqRp = 0; beqLastHwRp = 0; beqOutstanding = 0; beqQueueStalled = false; scanOutputPaused = false;
     beqLock = IOSimpleLockAlloc();
     if (!beqLock) return false;
+    mgmtLock = IOSimpleLockAlloc();
+    if (!mgmtLock) {
+        IOSimpleLockFree(beqLock);
+        beqLock = nullptr;
+        return false;
+    }
     rxPacketPoolLock = IOSimpleLockAlloc();
     if (!rxPacketPoolLock) {
+        IOSimpleLockFree(mgmtLock);
+        mgmtLock = nullptr;
         IOSimpleLockFree(beqLock);
         beqLock = nullptr;
         return false;
@@ -1308,7 +1470,6 @@ bool RealtekRTL8822C::init(OSDictionary* dictionary) {
     debugDataRxDelivered = 0;
     debugDataRxRejected = 0;
     strlcpy(debugOutputLastDrop, "none", sizeof(debugOutputLastDrop));
-    mgmtRp = 0;
     connStateCounter = 0;
     connStateStartTime = 0;
     targetSupportsCck = true;
@@ -1394,7 +1555,8 @@ bool RealtekRTL8822C::init(OSDictionary* dictionary) {
     channelCalibrationValid = false;
     calibratedChannel = 0;
     calibratedBandwidth = 0;
-    mgmtDesc = nullptr; mgmtDmaCmd = nullptr; mgmtPayloadDesc = nullptr; mgmtPayloadDmaCmd = nullptr; mgmtWp = 0;
+    mgmtDesc = nullptr; mgmtDmaCmd = nullptr; mgmtPayloadDesc = nullptr; mgmtPayloadDmaCmd = nullptr;
+    resetMgmtQueueAccounting();
     rxBufferDmaCmd = nullptr;
     rxBufferVirtAddr = nullptr;
     rxRp = 0;
@@ -1414,6 +1576,12 @@ bool RealtekRTL8822C::init(OSDictionary* dictionary) {
 
     h2cSeq = 0;
     lastBoxNum = 0;
+    scanFirmwareNotifyActive = false;
+    scanDensity = 0;
+    scanDensityValid = false;
+    scanHardwareClosureUnknown = false;
+    scanFirmwareFinishPending = false;
+    scanFirmwareFinishPolls = 0;
     rfeOption = 0;
     cutVersion = 0;
     rfPathMask = 0x03;
@@ -1449,6 +1617,12 @@ bool RealtekRTL8822C::init(OSDictionary* dictionary) {
     authTypeUpper = APPLE80211_AUTHTYPE_NONE;
     txPowerDbm = 14; // 14 dBm default
     countryCode[0] = 'U'; countryCode[1] = 'S'; countryCode[2] = 0;
+    systemRegionCode[0] = '0';
+    systemRegionCode[1] = '0';
+    systemRegionCode[2] = '\0';
+    systemRegionReceived = false;
+    systemRegionProfile = RtwRegulatoryPolicy::CountryProfile{};
+    systemRegionLookup = RtwRegulatoryPolicy::LookupResult::UnsupportedRegion;
     memset(scanResults, 0, sizeof(scanResults));
     scanResultCount = 0;
     scanInProgress = false;
@@ -1495,21 +1669,34 @@ bool RealtekRTL8822C::init(OSDictionary* dictionary) {
     memset(debugRxPpduBwValid, 0, sizeof(debugRxPpduBwValid));
     debugRxLastRate = 0;
     debugRxLastBw = 0;
-    connectedScanIndex = 0;
-    connectedScanEndIndex = kRtwScanChannelCount;
     connectedScanOriginalRcr = 0;
     connectedScanHomePrimary = 1;
     connectedScanHomeCenter = 1;
     connectedScanHomeBandwidth = 0;
     connectedScanHomePrimaryIndex = 0;
-    connectedScanPhase = 0;
-    connectedScanDrainRetries = 0;
-    scanHasHome = false;
-    scanProbeRequests = 0;
-    scanProbeFailures = 0;
-    scanPassiveDwells = 0;
+    scanHardwareActive = false;
+    scanHardwareClosureUnknown = false;
+    scanFirmwareFinishPending = false;
+    scanFirmwareFinishPolls = 0;
+    scanFinishPending = false;
+    scanFinishCancelled = false;
+    scanFinishRestoreHome = true;
+    scanFinishResumeOutput = true;
+    memset(scanFinishReason, 0, sizeof(scanFinishReason));
+    scanSavedRcr = 0;
+    scanSavedDigi = 0;
+    scanController = RTL8822CScanController();
+    for (UInt32 i = 0; i < kRtwScanChannelCount; i++) {
+        scanControllerChannels[i].primary = kRtwScanChannels[i].channel;
+        scanControllerChannels[i].activeProbe = kRtwScanChannels[i].active;
+        scanControllerChannels[i].dwellMs = kRtwScanChannels[i].active ? 55 : 110;
+    }
+    memset(scanDirectedChannels, 0, sizeof(scanDirectedChannels));
+    scanDirectedChannelCount = 0;
     memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
     scanDirectedChannel = 0;
+    memset(lastDirectedScanSsid, 0, sizeof(lastDirectedScanSsid));
+    lastDirectedScanCompletedTime = 0;
     pendingConnectValid = false;
     memset(pendingConnectSsid, 0, sizeof(pendingConnectSsid));
     memset(pendingConnectPassword, 0, sizeof(pendingConnectPassword));
@@ -1769,7 +1956,7 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                  read8(0x0618), read8(0x0619), read8(0x061a),
                  read8(0x061b), read8(0x061c), read8(0x061d));
         RTW_DEBUG_PROPERTY("Debug_BSSID_Readback", bssid_db);
-        RTW_DEBUG_PROPERTY("Debug_MGMT_Rp", (uint64_t)mgmtRp, 32);
+        RTW_DEBUG_PROPERTY("Debug_MGMT_Rp", (uint64_t)mgmtQueue.hardwareIndex(), 32);
 
         char coexDb[128];
         snprintf(coexDb, sizeof(coexDb), "73=%02x 40=%08x 4c6=%04x 762=%04x Ind38=%08x Ind54=%08x",
@@ -1792,46 +1979,64 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
             return kIOReturnBusy;
         }
         if (connState != CONN_STATE_DISCONNECTED &&
-            connState != CONN_STATE_CONNECTED) {
+            !(connState == CONN_STATE_CONNECTED && portAuthorized)) {
             setProperty("DriverStatus", "Scan rejected while connection setup is active");
             traceEvent("scan:rejected-connecting");
             return kIOReturnBusy;
         }
         memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
         scanDirectedChannel = 0;
+        scanDirectedChannelCount = 0;
         traceEvent("scan:requested");
         if (!startConnectedScan()) {
+            if (scanHardwareClosureUnknown) {
+                setProperty("DriverStatus",
+                            "Scan blocked: previous firmware scan transaction is unknown; reset required");
+                return kIOReturnError;
+            }
             setProperty("DriverStatus",
                         "Scan could not start in the current interface state");
             return kIOReturnNotReady;
         }
         return kIOReturnSuccess;
     } else if (cmd->isEqualTo("DirectedScan")) {
-        if (scanInProgress) {
-            setProperty("DriverStatus", "Directed scan already in progress");
-            return kIOReturnBusy;
-        }
-        if (connState != CONN_STATE_DISCONNECTED &&
-            connState != CONN_STATE_CONNECTED) {
-            setProperty("DriverStatus", "Directed scan rejected while connection setup is active");
-            return kIOReturnBusy;
-        }
         OSString* ssid = OSDynamicCast(OSString, dict->getObject("SSID"));
         if (!ssid || ssid->getLength() == 0 || ssid->getLength() > 32)
             return kIOReturnBadArgument;
-        strlcpy(scanDirectedSsid, ssid->getCStringNoCopy(),
-                sizeof(scanDirectedSsid));
-        scanDirectedChannel = 0;
-        for (int index = 0; index < customScanResultsCount; index++) {
-            if (strcmp(customScanResults[index].ssid, scanDirectedSsid) == 0) {
-                scanDirectedChannel = (UInt8)customScanResults[index].channel;
-                break;
+        const char* requestedSsid = ssid->getCStringNoCopy();
+        if (!requestedSsid || requestedSsid[0] == '\0' ||
+            strlen(requestedSsid) > 32)
+            return kIOReturnBadArgument;
+        if (scanInProgress) {
+            if (scanDirectedSsid[0] == '\0') {
+                strlcpy(scanDirectedSsid, requestedSsid,
+                        sizeof(scanDirectedSsid));
             }
+            setProperty("DriverStatus", "Directed scan joined active scan");
+            traceEvent("scan:directed-joined-active");
+            return kIOReturnSuccess;
         }
+        if (connState != CONN_STATE_DISCONNECTED &&
+            !(connState == CONN_STATE_CONNECTED && portAuthorized)) {
+            if (connectionAttemptActive)
+                publishConnectionAttempt("terminal", "cancelled", "replaced");
+            disconnectFromNetwork("reconnect", false);
+        }
+        strlcpy(scanDirectedSsid, requestedSsid,
+                sizeof(scanDirectedSsid));
+        uint64_t now = 0;
+        clock_get_uptime(&now);
+        (void)buildDirectedScanChannels(scanDirectedSsid, now);
         traceEvent("scan:directed-requested");
         if (!startConnectedScan()) {
             memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
             scanDirectedChannel = 0;
+            scanDirectedChannelCount = 0;
+            if (scanHardwareClosureUnknown) {
+                setProperty("DriverStatus",
+                            "Directed scan blocked: previous firmware scan transaction is unknown; reset required");
+                return kIOReturnError;
+            }
             setProperty("DriverStatus", "Directed scan could not start");
             return kIOReturnNotReady;
         }
@@ -1866,15 +2071,26 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
     } else if (cmd->isEqualTo("Connect")) {
         OSString *ssid = OSDynamicCast(OSString, dict->getObject("SSID"));
         if (!ssid) return kIOReturnBadArgument;
+        const char* requestedSsid = ssid->getCStringNoCopy();
+        OSString* password = OSDynamicCast(OSString,
+                                           dict->getObject("Password"));
+        const char* passwordText = password ? password->getCStringNoCopy() : "";
+        if (!requestedSsid || requestedSsid[0] == '\0' ||
+            strlen(requestedSsid) > 32 ||
+            !passwordText || strlen(passwordText) > 64)
+            return kIOReturnBadArgument;
+        if (scanHardwareClosureUnknown) {
+            setProperty("DriverStatus",
+                        "Connection blocked: previous firmware scan transaction is unknown; reset required");
+            if (connectionAttemptActive)
+                publishConnectionAttempt("terminal", "failure", "scan-cleanup-unknown");
+            return kIOReturnError;
+        }
         if (scanInProgress) {
-            const char* requestedSsid = ssid->getCStringNoCopy();
-            OSString* password = OSDynamicCast(OSString,
-                                               dict->getObject("Password"));
-            const char* passwordText = password ? password->getCStringNoCopy() : "";
-            if (!requestedSsid || strlen(requestedSsid) > 32 ||
-                !passwordText || strlen(passwordText) > 64)
-                return kIOReturnBadArgument;
-
+            if (scanDirectedSsid[0] == '\0') {
+                strlcpy(scanDirectedSsid, requestedSsid,
+                        sizeof(scanDirectedSsid));
+            }
             if (pendingConnectValid && connectionAttemptActive)
                 publishConnectionAttempt("terminal", "cancelled", "replaced");
             clearPendingConnect();
@@ -1884,6 +2100,8 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                     sizeof(pendingConnectPassword));
             pendingConnectValid = true;
             beginConnectionAttempt(requestedSsid, "queued");
+            if (!(connState == CONN_STATE_CONNECTED && portAuthorized))
+                setProperty("WiFiStatus", "Scanning");
             setProperty("ConnectionQueueState",
                         "queued=1 policy=latest-wins trigger=scan-complete");
             setProperty("DriverStatus",
@@ -1892,8 +2110,7 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
             return kIOReturnSuccess;
         }
 
-        const char* requestedSsid = ssid->getCStringNoCopy();
-        bool sameTarget = requestedSsid && strcmp(targetSsid, requestedSsid) == 0;
+        bool sameTarget = strcmp(targetSsid, requestedSsid) == 0;
         if (connState == CONN_STATE_CONNECTED && sameTarget && portAuthorized) {
             traceEvent("connect:already-connected");
             setProperty("WiFiStatus", "Connected");
@@ -1912,23 +2129,29 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
             // Treat a new command as an intentional replacement attempt.
             traceEvent("connect:restart-pending-attempt");
         }
-        RTW_DEBUG_LOG("RealtekRTL8822C: Request to connect to SSID: %s\n", ssid->getCStringNoCopy());
-        traceEvent("connect:requested");
-        int found_idx = -1;
-        for (int i = 0; i < customScanResultsCount; i++) {
-            if (strcmp(customScanResults[i].ssid, ssid->getCStringNoCopy()) == 0) {
-                found_idx = i;
-                break;
-            }
+        if (connState != CONN_STATE_DISCONNECTED &&
+            !(connState == CONN_STATE_CONNECTED && portAuthorized)) {
+            if (!runningPendingConnect && connectionAttemptActive)
+                publishConnectionAttempt("terminal", "cancelled", "replaced");
+            disconnectFromNetwork("reconnect", false);
         }
+        RTW_DEBUG_LOG("RealtekRTL8822C: Request to connect to SSID: %s\n", requestedSsid);
+        traceEvent("connect:requested");
+        uint64_t scanNow = 0;
+        clock_get_uptime(&scanNow);
+        int found_idx = selectBestBssForSsid(requestedSsid, scanNow);
 
         UInt64 scanAgeNs = kRtwRecentScanMaxAgeNs + 1;
         UInt64 resultAgeNs = kRtwRecentScanMaxAgeNs + 1;
-        uint64_t scanNow = 0;
-        clock_get_uptime(&scanNow);
-        if (lastScanCompletedTime != 0) {
+        UInt64 directedScanAgeNs = kRtwRecentScanMaxAgeNs + 1;
+        if (lastScanCompletedTime != 0 && scanNow >= lastScanCompletedTime) {
             absolutetime_to_nanoseconds(scanNow - lastScanCompletedTime,
                                         &scanAgeNs);
+        }
+        if (lastDirectedScanCompletedTime != 0 &&
+            scanNow >= lastDirectedScanCompletedTime) {
+            absolutetime_to_nanoseconds(
+                scanNow - lastDirectedScanCompletedTime, &directedScanAgeNs);
         }
         if (found_idx >= 0 && customScanResults[found_idx].last_seen_time != 0 &&
             scanNow >= customScanResults[found_idx].last_seen_time) {
@@ -1936,12 +2159,23 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                 scanNow - customScanResults[found_idx].last_seen_time,
                 &resultAgeNs);
         }
+        bool directedScanFresh = lastDirectedScanCompletedTime != 0 &&
+                                 strcmp(lastDirectedScanSsid, requestedSsid) == 0 &&
+                                 directedScanAgeNs <= kRtwRecentScanMaxAgeNs;
         bool useRecentScan = found_idx >= 0 &&
                              scanAgeNs <= kRtwRecentScanMaxAgeNs &&
                              resultAgeNs <= kRtwRecentScanMaxAgeNs;
+        bool hasFreshSweep = runningPendingConnect || directedScanFresh ||
+                             (found_idx >= 0 && scanAgeNs <= kRtwRecentScanMaxAgeNs);
         if (useRecentScan) {
             traceEvent("connect:recent-scan-cache");
             setProperty("DriverStatus", "Using recent scan result for connection");
+        } else if (hasFreshSweep) {
+            traceEvent("connect:fresh-scan-result");
+            if (found_idx >= 0) {
+                setProperty("DriverStatus",
+                            "Using cached network after fresh scan sweep");
+            }
         } else {
             traceEvent("connect:async-scan-required");
             setProperty("DriverStatus",
@@ -1962,7 +2196,26 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
             traceEvent("connect:target-not-found");
             setProperty("WiFiStatus", "Failed");
             setProperty("DriverStatus", "Requested SSID not found in fresh scan");
+            if (!connectionAttemptActive)
+                beginConnectionAttempt(requestedSsid, "preparing");
+            publishConnectionAttempt("terminal", "failure", "not-found");
             return kIOReturnNotFound;
+        }
+        if (customScanResults[found_idx].security_mode == SECURITY_UNSUPPORTED) {
+            setProperty("WiFiStatus", "WPAUnsupported");
+            setProperty("DriverStatus", "Only WPA2-Personal with RSN-CCMP is supported");
+            if (!connectionAttemptActive)
+                beginConnectionAttempt(requestedSsid, "preparing");
+            publishConnectionAttempt("terminal", "failure", "unsupported-security");
+            return kIOReturnUnsupported;
+        }
+        if (!rtwChannelCanTransmit(customScanResults[found_idx].channel)) {
+            setProperty("WiFiStatus", "ChannelUnavailable");
+            setProperty("DriverStatus", "This channel is receive-only until DFS/regulatory TX support is implemented");
+            if (!connectionAttemptActive)
+                beginConnectionAttempt(requestedSsid, "preparing");
+            publishConnectionAttempt("terminal", "failure", "channel-unavailable");
+            return kIOReturnUnsupported;
         }
 
         if (connState != CONN_STATE_DISCONNECTED) {
@@ -1970,7 +2223,7 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                 publishConnectionAttempt("terminal", "cancelled", "replaced");
             disconnectFromNetwork("reconnect", connState == CONN_STATE_CONNECTED);
         }
-        if (runningPendingConnect)
+        if (runningPendingConnect && connectionAttemptActive)
             publishConnectionAttempt("preparing", "pending", "none");
         else
             beginConnectionAttempt(requestedSsid, "preparing");
@@ -2022,7 +2275,9 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                  "target=%s mode=%s rsn_ie_len=%u port=closed pairwise=0 group=0 cam=empty next=wpa-handshake",
                  targetSsid,
                  targetSecurityMode == SECURITY_WPA2 ? "wpa2" :
-                 (targetSecurityMode == SECURITY_WPA ? "wpa" : "open"),
+                 (targetSecurityMode == SECURITY_WPA ? "wpa" :
+                  (targetSecurityMode == SECURITY_UNSUPPORTED ?
+                   "unsupported" : "open")),
                  targetRsnIeLen);
         RTW_DEBUG_PROPERTY("Debug_Security_State", securityDb);
         portAuthorized = false;
@@ -2034,7 +2289,6 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                                          "crypto-unavailable");
                 return kIOReturnNotReady;
             }
-            OSString* password = OSDynamicCast(OSString, dict->getObject("Password"));
             if (!parseAndSelectRsn()) {
                 traceEvent("connect:wpa-suite-unsupported");
                 setProperty("WiFiStatus", "WPAUnsupported");
@@ -2043,8 +2297,7 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                                          "unsupported-security");
                 return kIOReturnUnsupported;
             }
-            const char* passwordText = password ? password->getCStringNoCopy() : nullptr;
-            size_t passwordLength = passwordText ? strlen(passwordText) : 0;
+            size_t passwordLength = password ? strlen(passwordText) : 0;
             if (passwordLength > 64) passwordLength = 65;
             char passwordCopy[65];
             memset(passwordCopy, 0, sizeof(passwordCopy));
@@ -2159,7 +2412,7 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
         }
         RTW_DEBUG_PROPERTY("Debug_TXDMA_Status_AfterChannel", (uint64_t)read32(0x0210), 32);
 
-        // Force WLAN-only Coexistence settings
+        // Retain the runtime-confirmed WLAN grant policy during association.
         initCoexWifiOnly();
 
         bool useCachedCalibration = channelCalibrationValid &&
@@ -2217,8 +2470,10 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
         if (sendAuthRequest()) {
             return kIOReturnSuccess;
         } else {
+            connState = CONN_STATE_DISCONNECTED;
             traceEvent("auth:queue-failed");
             setProperty("WiFiStatus", "Failed");
+            setProperty("DriverStatus", "Authentication request could not be queued");
             publishConnectionAttempt("terminal", "failure",
                                      "auth-queue-failed");
             return kIOReturnError;
@@ -2270,7 +2525,8 @@ void RealtekRTL8822C::publishDebugSnapshot() {
              RTW_VERSION, connectionStateName(), customScanResultsCount, targetChannel,
              targetCenterChannel,
              targetBandwidth == 2 ? 80U : (targetBandwidth == 1 ? 40U : 20U),
-             (unsigned int)rxRp, (unsigned int)mgmtWp, (unsigned int)mgmtRp,
+             (unsigned int)rxRp, (unsigned int)mgmtQueue.hostIndex(),
+             (unsigned int)mgmtQueue.hardwareIndex(),
              (unsigned int)beqWp, (unsigned int)beqRp, isrCallsCount,
              debugAuthRxCount, debugMgntdokCount, debugC2hRxCount,
              (unsigned int)authAttempts, (unsigned int)assocAttempts,
@@ -2819,6 +3075,10 @@ void RealtekRTL8822C::free(void) {
     if (beqLock) {
         IOSimpleLockFree(beqLock);
         beqLock = nullptr;
+    }
+    if (mgmtLock) {
+        IOSimpleLockFree(mgmtLock);
+        mgmtLock = nullptr;
     }
     super::free();
 }
@@ -4297,21 +4557,27 @@ bool RealtekRTL8822C::start(IOService* provider) {
     write16(0x0384, 0);
 
     // === MGMTQ Allocation ===
-    mgmtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kRtwDmaRingMemoryOptions, 128 * 16, 0x00000000FFFFFFFFULL);
+    mgmtDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kRtwDmaRingMemoryOptions,
+        RTL8822CMgmtQueue::kCapacity * RTL8822CMgmtQueue::kBufferDescriptorSize,
+        0x00000000FFFFFFFFULL);
     if (!mgmtDesc) return failStart(provider, "Failed to allocate MGMTQ descriptor", "start:mgmtq-allocation-failed");
     mgmtDmaCmd = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, 0, IODMACommand::kBypassed, 0, 0, nullptr);
     if (!mgmtDmaCmd) return failStart(provider, "Failed to create MGMTQ DMA command", "start:mgmtq-dma-command-failed");
     if (!prepareDmaMapping(mgmtDesc, mgmtDmaCmd, &mgmtPhysAddr))
         return failStart(provider, "Failed to map MGMTQ DMA memory", "start:mgmtq-dma-map-failed");
-    mgmtPayloadDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kRtwDmaPayloadMemoryOptions, 128 * 2048, 0x00000000FFFFFFFFULL);
+    mgmtPayloadDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kRtwDmaPayloadMemoryOptions,
+        RTL8822CMgmtQueue::kCapacity * RTL8822CMgmtQueue::kPayloadSlotSize,
+        0x00000000FFFFFFFFULL);
     if (!mgmtPayloadDesc) return failStart(provider, "Failed to allocate MGMTQ payload", "start:mgmtq-payload-allocation-failed");
     mgmtPayloadDmaCmd = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, 0, IODMACommand::kBypassed, 0, 0, nullptr);
     if (!mgmtPayloadDmaCmd) return failStart(provider, "Failed to create MGMTQ payload DMA command", "start:mgmtq-payload-dma-command-failed");
     if (!prepareDmaMapping(mgmtPayloadDesc, mgmtPayloadDmaCmd, &mgmtPayloadPhysAddr))
         return failStart(provider, "Failed to map MGMTQ payload DMA memory", "start:mgmtq-payload-dma-map-failed");
     write32(0x0310, (UInt32)(mgmtPhysAddr & 0xFFFFFFFF));
-    write16(0x0380, 128);
-    mgmtWp = 0;
+    write16(0x0380, RTL8822CMgmtQueue::kCapacity);
+    resetMgmtQueueAccounting();
 
     // ===================== RX Ring Allocation and Initialization =====================
     // Allocate an uncached RX descriptor ring (512 descriptors * 8 bytes).
@@ -4466,6 +4732,8 @@ bool RealtekRTL8822C::start(IOService* provider) {
 
 void RealtekRTL8822C::stop(IOService* provider) {
     RTW_DEBUG_LOG("RealtekRTL8822C: Stopping...\n");
+    if (scanInProgress)
+        finishConnectedScan(true, "driver-stop", (scanController.mode() == RTL8822CScanController::Mode::Connected), false);
     clearPendingConnect();
     if (hardwareReady && !hardwareSuspended) suspendHardware();
     hardwareReady = false;
@@ -4535,8 +4803,9 @@ void RealtekRTL8822C::stop(IOService* provider) {
     if (rxBufferDmaCmd) { rxBufferDmaCmd->complete(); rxBufferDmaCmd->release(); rxBufferDmaCmd = nullptr; }
     if (rxBufferDesc) { rxBufferDesc->complete(); rxBufferDesc->release(); rxBufferDesc = nullptr; }
 
-    beqWp = 0; beqRp = 0; beqLastHwRp = 0; beqOutstanding = 0; beqQueueStalled = false;
-    h2cqWp = mgmtWp = mgmtRp = rxRp = 0;
+    beqWp = 0; beqRp = 0; beqLastHwRp = 0; beqOutstanding = 0; beqQueueStalled = false; scanOutputPaused = false;
+    h2cqWp = rxRp = 0;
+    resetMgmtQueueAccounting();
     h2cqPhysAddr = h2cPayloadPhysAddr = 0;
     beqPhysAddr = beqPayloadPhysAddr = 0;
     mgmtPhysAddr = mgmtPayloadPhysAddr = 0;
@@ -4544,6 +4813,8 @@ void RealtekRTL8822C::stop(IOService* provider) {
     rxBufferVirtAddr = nullptr;
     customScanResultsCount = 0;
     lastScanCompletedTime = 0;
+    lastDirectedScanCompletedTime = 0;
+    memset(lastDirectedScanSsid, 0, sizeof(lastDirectedScanSsid));
     connState = CONN_STATE_DISCONNECTED;
     memset(targetSsid, 0, sizeof(targetSsid));
     memset(targetBssid, 0, sizeof(targetBssid));
@@ -4567,7 +4838,6 @@ void RealtekRTL8822C::stop(IOService* provider) {
     txSeqNum = 0;
     debugMgntdokCount = 0;
     debugBcndmaintCount = 0;
-    mgmtRp = 0;
     connStateCounter = 0;
     targetSupportsCck = true;
     targetSupportsHt = false;
@@ -4616,7 +4886,8 @@ bool RealtekRTL8822C::reprogramDmaRings() {
     memset(h2cqDesc->getBytesNoCopy(), 0, 128U * 16U);
     memset(h2cPayloadDesc->getBytesNoCopy(), 0, 128U * 128U);
     memset(beqDesc->getBytesNoCopy(), 0, 256U * 16U);
-    memset(mgmtDesc->getBytesNoCopy(), 0, 128U * 16U);
+    memset(mgmtDesc->getBytesNoCopy(), 0,
+           RTL8822CMgmtQueue::kCapacity * RTL8822CMgmtQueue::kBufferDescriptorSize);
 
     UInt8* rxRing = static_cast<UInt8*>(rxRingDesc->getBytesNoCopy());
     memset(rxRing, 0, 512U * 8U);
@@ -4632,7 +4903,9 @@ bool RealtekRTL8822C::reprogramDmaRings() {
     h2cqWp = 0;
     beqWp = beqRp = beqLastHwRp = beqOutstanding = 0;
     beqQueueStalled = false;
-    mgmtWp = mgmtRp = rxRp = 0;
+    scanOutputPaused = false;
+    resetMgmtQueueAccounting();
+    rxRp = 0;
 
     write32(0x1320, static_cast<UInt32>(h2cqPhysAddr));
     write16(0x1328, 128);
@@ -4646,7 +4919,7 @@ bool RealtekRTL8822C::reprogramDmaRings() {
     write32(0x0318, 0);
     write16(0x0384, 0);
     write32(0x0310, static_cast<UInt32>(mgmtPhysAddr));
-    write16(0x0380, 128);
+    write16(0x0380, RTL8822CMgmtQueue::kCapacity);
     write32(0x0338, static_cast<UInt32>(rxRingPhysAddr));
     write16(0x0382, 512);
     write16(0x03b4, 0);
@@ -4672,6 +4945,13 @@ void RealtekRTL8822C::resetFirmwareH2cState(const char* reason) {
     h2cSeq = 0;
     lastBoxNum = 0;
     h2cqWp = 0;
+    scanFirmwareNotifyActive = false;
+    scanDensity = 0;
+    scanDensityValid = false;
+    scanHardwareActive = false;
+    scanHardwareClosureUnknown = false;
+    scanFirmwareFinishPending = false;
+    scanFirmwareFinishPolls = 0;
     RTW_DEBUG_REMOVE_PROPERTY("Debug_H2C_Mailbox_Error");
 
     char db[192];
@@ -4800,6 +5080,8 @@ bool RealtekRTL8822C::rollbackFailedResume(const char* stage) {
 bool RealtekRTL8822C::suspendHardware() {
     if (hardwareSuspended) return true;
 
+    if (scanInProgress)
+        finishConnectedScan(true, "system-sleep", (scanController.mode() == RTL8822CScanController::Mode::Connected), false);
     interfaceEnabledBeforeSleep = interfaceEnabled;
     interfaceEnabled = false;
     bool hadConnectionState = connState != CONN_STATE_DISCONNECTED;
@@ -4830,6 +5112,7 @@ bool RealtekRTL8822C::suspendHardware() {
     bool enteredCardEmu = parsePowerSeq(trans_act_to_cardemu_8822c);
     bool enteredCardDis = parsePowerSeq(trans_cardemu_to_carddis_8822c);
     bool poweredOff = enteredCardEmu && enteredCardDis;
+    resetScanAfterPowerOff(poweredOff);
     pciDevice->setBusMasterEnable(false);
     hardwareSuspended = true;
     powerState = APPLE80211_POWER_OFF;
@@ -5224,17 +5507,24 @@ bool RealtekRTL8822C::downloadFirmware() {
     UInt8* bcnqVirtAddr = (UInt8*)bcnqDesc->getBytesNoCopy();
 
     // Phase 3: Firmware Loading
-    if (rtw8822c_fw_len <= 0x20) {
+    if (rtw8822c_fw_len < RtwFirmwareProtocol::kHeaderSize) {
         setProperty("DriverStatus", "Firmware Header too small!");
         return false;
     }
 
-    UInt32 dmem_addr = *(UInt32*)(&rtw8822c_fw[0x20]);
-    UInt32 dmem_size = *(UInt32*)(&rtw8822c_fw[0x24]);
-    UInt32 imem_size = *(UInt32*)(&rtw8822c_fw[0x30]);
-    UInt32 emem_size = *(UInt32*)(&rtw8822c_fw[0x34]);
-    UInt32 emem_addr = *(UInt32*)(&rtw8822c_fw[0x38]);
-    UInt32 imem_addr = *(UInt32*)(&rtw8822c_fw[0x3C]);
+    const size_t firmwareLength = static_cast<size_t>(rtw8822c_fw_len);
+    UInt32 dmem_addr = RtwFirmwareProtocol::readLe32(
+        rtw8822c_fw, firmwareLength, 0x20);
+    UInt32 dmem_size = RtwFirmwareProtocol::readLe32(
+        rtw8822c_fw, firmwareLength, 0x24);
+    UInt32 imem_size = RtwFirmwareProtocol::readLe32(
+        rtw8822c_fw, firmwareLength, 0x30);
+    UInt32 emem_size = RtwFirmwareProtocol::readLe32(
+        rtw8822c_fw, firmwareLength, 0x34);
+    UInt32 emem_addr = RtwFirmwareProtocol::readLe32(
+        rtw8822c_fw, firmwareLength, 0x38);
+    UInt32 imem_addr = RtwFirmwareProtocol::readLe32(
+        rtw8822c_fw, firmwareLength, 0x3c);
 
     UInt8 mem_usage = rtw8822c_fw[0x18];
     if (!(mem_usage & 0x10)) emem_size = 0; // BIT(4) for EMEM
@@ -5445,7 +5735,8 @@ bool RealtekRTL8822C::downloadFirmware() {
             UInt32 sw_data_offset = 64; // FW_HDR_SIZE, start of DMEM
             UInt16 xor16 = 0;
             for (UInt32 i = 0; i < section_size; i += 2) {
-                UInt16 word = *(UInt16*)(&rtw8822c_fw[sw_data_offset + i]);
+                UInt16 word = RtwFirmwareProtocol::readLe16(
+                    rtw8822c_fw, firmwareLength, sw_data_offset + i);
                 xor16 ^= word;
             }
             char swChk[128];
@@ -5564,6 +5855,8 @@ IOReturn RealtekRTL8822C::setInterfaceEnabledGated(bool enabled) {
     interfaceEnabled = false;
     IOOutputQueue* queue = getOutputQueue();
     if (queue) queue->stop();
+    if (scanInProgress)
+        finishConnectedScan(true, "interface-disabled", (scanController.mode() == RTL8822CScanController::Mode::Connected), false);
     if (connState != CONN_STATE_DISCONNECTED)
         disconnectFromNetwork("interface-disabled", true);
     else
@@ -5743,7 +6036,7 @@ void RealtekRTL8822C::serviceBeqCompletion(bool fromRxPoll) {
     // Linux rtw_pci_tx_isr() wakes only when avail_desc() > 4. One slot is
     // permanently reserved, so a 256-entry ring has 255 - outstanding free
     // descriptors and the matching condition is outstanding <= 250.
-    if (beqQueueStalled && beqOutstanding < 251) {
+    if (!scanOutputPaused && beqQueueStalled && beqOutstanding < 251) {
         beqQueueStalled = false;
         restartOutput = true;
     }
@@ -5917,7 +6210,7 @@ RealtekRTL8822C::DataEnqueueResult RealtekRTL8822C::enqueueEthernetData(
     // descriptors remain after a submission. Since IOBasicOutputQueue asks
     // us for the next packet before it can observe that state, stall that next
     // call at 254 outstanding rather than consuming the final reserved slot.
-    if (beqOutstanding >= 254) {
+    if (scanOutputPaused || beqOutstanding >= 254) {
         beqQueueStalled = true;
         IOSimpleLockUnlockEnableInterrupt(beqLock, interruptState);
         return DATA_ENQUEUE_RING_FULL;
@@ -5987,8 +6280,7 @@ RealtekRTL8822C::DataEnqueueResult RealtekRTL8822C::enqueueEthernetData(
     bool isIcmp = ethType == 0x0800 && ethLen >= 35 && ethFrame[23] == 1;
     UInt8 reportSn = 0;
     if (requestReport && !debugDataReportPending && (ethType == 0x0806 || isIcmp)) {
-        txSeqNum = (txSeqNum + 1) % 64;
-        reportSn = (UInt8)((txSeqNum << 2) & 0xfc);
+        reportSn = nextReportSequence();
         debugDataReportSn = reportSn;
         debugDataReportEtherType = ethType;
         debugDataReportSeq = dataSn;
@@ -6373,6 +6665,13 @@ bool RealtekRTL8822C::parseAndSelectRsn() {
     if (targetSecurityMode != SECURITY_WPA2 || targetRsnIeLen < 20 ||
         targetRsnIe[0] != 48 || targetRsnIe[1] + 2 != targetRsnIeLen) {
         RTW_DEBUG_PROPERTY("Debug_Security_State", "unsupported: WPA2 RSN IE required");
+        return false;
+    }
+
+    RtwWpaCapabilities caps = {};
+    if (!rtwParseRsnCapabilities(targetRsnIe, targetRsnIeLen,
+                                 &caps) || !caps.rsnValid) {
+        RTW_DEBUG_PROPERTY("Debug_Security_State", "unsupported: mixed/WPA RSN has no supported PSK-CCMP selection");
         return false;
     }
 
@@ -7119,8 +7418,11 @@ void RealtekRTL8822C::handleInterrupt(OSObject* owner, IOInterruptEventSource* s
     }
     if (h0 & 0x00000040) { // IMR_MGNTDOK (BIT 6)
         debugMgntdokCount++;
-        UInt32 bd_idx = read32(0x03B0);
-        mgmtRp = (bd_idx >> 16) & 0x0FFF;
+        if (mgmtLock) {
+            IOInterruptState state = IOSimpleLockLockDisableInterrupt(mgmtLock);
+            mgmtQueue.observeHardware(read32(0x03b0));
+            IOSimpleLockUnlockEnableInterrupt(mgmtLock, state);
+        }
     }
     if (h0 & 0x00004000) { // IMR_BCNDMAINT_E (BIT 14)
         debugBcndmaintCount++;
@@ -7317,10 +7619,22 @@ void RealtekRTL8822C::handleInterrupt(OSObject* owner, IOInterruptEventSource* s
                     handleRxDataFrame(rx_frame, payload_len, enc_type, decrypted);
                 }
             } else if (is_c2h && !crc_err && pkt_len >= 2) {
+                const UInt8* c2hPacket = rx_buf + pkt_offset;
+                UInt8 density = 0;
+                if (RtwFirmwareProtocol::parseScanResult(c2hPacket, pkt_len,
+                                                         &density)) {
+                    scanDensity = density;
+                    scanDensityValid = true;
+                    if (scanFirmwareFinishPending) {
+                        scanFirmwareFinishPending = false;
+                        scanFirmwareNotifyActive = false;
+                        traceEvent("scan:fw-finish-ack");
+                    }
+                }
 #if RTW_DEBUG
-                // This driver has no operational C2H consumer here. CCX and
-                // generic reports below exist solely for diagnostics, so do
-                // not parse or format them in the Release receive path.
+                // Scan-result density is consumed above in both profiles. CCX
+                // and generic reports below exist solely for diagnostics, so
+                // do not format them in the Release receive path.
                 const UInt8* c2h = rx_buf + pkt_offset;
                 UInt8 c2h_id = c2h[0];
                 UInt8 c2h_seq = c2h[1];
@@ -7402,9 +7716,12 @@ void RealtekRTL8822C::handleInterrupt(OSObject* owner, IOInterruptEventSource* s
                 }
 
                 if (isCcxReport && debugMgmtShadowValid && ccxReportSn == debugMgmtReportSn && mgmtPayloadDesc) {
-                    UInt8* currentSlot = (UInt8*)mgmtPayloadDesc->getBytesNoCopy() + debugMgmtSlot * 2048;
-                    bool descSame = memcmp(currentSlot, debugMgmtShadow, 48) == 0;
-                    bool frameSame = memcmp(currentSlot + 48, debugMgmtShadow + 48, 30) == 0;
+                    UInt8* currentSlot = static_cast<UInt8*>(mgmtPayloadDesc->getBytesNoCopy()) +
+                                         debugMgmtSlot * RTL8822CMgmtQueue::kPayloadSlotSize;
+                    bool descSame = memcmp(currentSlot, debugMgmtShadow,
+                                           RTL8822CMgmtQueue::kDescriptorSize) == 0;
+                    bool frameSame = memcmp(currentSlot + RTL8822CMgmtQueue::kDescriptorSize,
+                                            debugMgmtShadow + RTL8822CMgmtQueue::kDescriptorSize, 30) == 0;
                     UInt16 descXor = 0;
                     for (UInt32 i = 0; i < 24; i++) {
                         descXor ^= OSReadLittleInt16(currentSlot, i * 2);
@@ -7414,7 +7731,7 @@ void RealtekRTL8822C::handleInterrupt(OSObject* owner, IOInterruptEventSource* s
                     snprintf(postTx, sizeof(postTx),
                              "sn=%02x status=%02x ack=%d idx=%08x rp=%u mgntdok=%d txdma=%08x pause=%02x txfifo=%08x edcca=%u ofdm=%08x delta=%u wire=%08x/%08x cca=%08x rf0=%05x/%05x rfmode=%x/%x same=%d/%d xor=%04x",
                              ccxReportSn, ccxReportStatus, ccxReportStatus == 0 ? 1 : 0,
-                             (unsigned int)read32(0x03b0), (unsigned int)mgmtRp,
+                             (unsigned int)read32(0x03b0), (unsigned int)mgmtQueue.hardwareIndex(),
                              debugMgntdokCount, (unsigned int)read32(0x0210), read8(0x0522),
                              (unsigned int)read32(0x1e70),
                              (unsigned int)read32Mask(0x2d38, 1U << 24),
@@ -7697,8 +8014,11 @@ void RealtekRTL8822C::configTrxMode(UInt8 tx_path, UInt8 rx_path, bool is_tx2_pa
 }
 
 bool RealtekRTL8822C::sendH2CCommand(const UInt8* h2c) {
-    UInt32 msg = *(const UInt32*)h2c;
-    UInt32 msg_ext = *(const UInt32*)(h2c + 4);
+    if (!h2c) return false;
+    UInt32 msg = 0;
+    UInt32 msg_ext = 0;
+    memcpy(&msg, h2c, sizeof(msg));
+    memcpy(&msg_ext, h2c + sizeof(msg), sizeof(msg_ext));
 
     UInt8 box = lastBoxNum;
     UInt32 box_reg, box_ex_reg;
@@ -9450,92 +9770,67 @@ void RealtekRTL8822C::handleControlFrame(const UInt8* frame, UInt32 len) {
     if (tid < RX_BA_TID_COUNT && rxBa[tid].active) advanceRxReorder(tid, startSeq);
 }
 
-bool RealtekRTL8822C::transmitWifiFrame(const UInt8* frame, UInt32 len, UInt8 qsel) {
-    // Data traffic must pass through enqueueEthernetData(), which owns BEQ
-    // locking, completion accounting and output-queue backpressure. The old
-    // non-management fallback wrote BEQ without any of those protections.
-    if (!frame || len == 0 || len > 2000 || qsel != 18) return false;
+UInt8 RealtekRTL8822C::nextReportSequence() {
+    // BEQ and MGMTQ have separate locks, but firmware report sequence numbers
+    // share one six-bit namespace. Atomically advance the common counter so a
+    // simultaneous data and management submission cannot reuse a report slot.
+    const UInt32 previous = static_cast<UInt32>(OSIncrementAtomic(
+        reinterpret_cast<volatile SInt32*>(&txSeqNum)));
+    return static_cast<UInt8>(((previous + 1U) & 0x3fU) << 2);
+}
+
+RTL8822CMgmtQueue::SubmitResult RealtekRTL8822C::submitManagementFrame(
+    const UInt8* frame, UInt32 len) {
+    if (!frame || len == 0 || len > RTL8822CMgmtQueue::kMaxFrameSize)
+        return MgmtSubmitResult::InvalidFrame;
     IOBufferMemoryDescriptor* desc = mgmtDesc;
     IOBufferMemoryDescriptor* payloadDesc = mgmtPayloadDesc;
     IODMACommand* dmaCmd = mgmtDmaCmd;
     IODMACommand* payloadDmaCmd = mgmtPayloadDmaCmd;
-    UInt32 wp = mgmtWp;
-    const UInt32 idx_reg = 0x03B0;
-    if (((wp + 1) % 128) == mgmtRp) {
+    const UInt32 idx_reg = 0x03b0;
+    if (!ioBase || hardwareSuspended || !payloadDesc || !desc ||
+        !dmaCmd || !payloadDmaCmd || !mgmtLock)
+        return MgmtSubmitResult::NotReady;
+    IOInterruptState mgmtLockState =
+        IOSimpleLockLockDisableInterrupt(mgmtLock);
+    mgmtQueue.observeHardware(read32(idx_reg));
+    uint32_t wp = 0;
+    if (!mgmtQueue.nextSlot(&wp)) {
+        IOSimpleLockUnlockEnableInterrupt(mgmtLock, mgmtLockState);
         setProperty("DriverStatus", "MGMT queue full!");
-        return false;
+        return MgmtSubmitResult::RingFull;
     }
 
-    if (!ioBase || !payloadDesc || !desc || !dmaCmd || !payloadDmaCmd)
-        return false;
-
-    volatile UInt32* buf_desc = (volatile UInt32*)((UInt8*)desc->getBytesNoCopy() + wp * 16);
-    UInt8* slot_virt = (UInt8*)payloadDesc->getBytesNoCopy() + wp * 2048;
-    UInt32 slot_dma = (UInt32)(mgmtPayloadPhysAddr + wp * 2048);
+    UInt8* buf_desc_bytes = static_cast<UInt8*>(desc->getBytesNoCopy()) +
+                            wp * RTL8822CMgmtQueue::kBufferDescriptorSize;
+#if RTW_DEBUG
+    volatile UInt32* buf_desc = reinterpret_cast<volatile UInt32*>(buf_desc_bytes);
+#endif
+    UInt8* slot_virt = static_cast<UInt8*>(payloadDesc->getBytesNoCopy()) +
+                       wp * RTL8822CMgmtQueue::kPayloadSlotSize;
+    UInt32 slot_dma = static_cast<UInt32>(mgmtPayloadPhysAddr +
+                                          wp * RTL8822CMgmtQueue::kPayloadSlotSize);
 #if RTW_DEBUG
     UInt32 slot_phys = (UInt32)(payloadDesc->getPhysicalSegment(
-        wp * 2048, NULL) & 0xFFFFFFFF);
+        wp * RTL8822CMgmtQueue::kPayloadSlotSize, NULL) & 0xFFFFFFFF);
     char dmaDb[128];
     snprintf(dmaDb, sizeof(dmaDb),
              "phys=0x%08x iova=0x%08x match=%d", slot_phys, slot_dma,
              slot_phys == slot_dma);
-    RTW_DEBUG_PROPERTY("Debug_MGMT_DMA_Addr", dmaDb);
 #endif
 
-    volatile UInt32* tx_desc = (volatile UInt32*)slot_virt;
-    memset((void*)tx_desc, 0, 48);
-
-    // W0: TXPKTSIZE, OFFSET, LS, DISQSELSEQ
-    tx_desc[0] = (len & 0xFFFF) | (48 << 16) | (1U << 26) | (1U << 31);
-
-    // Linux uses the G table for 5 GHz management and B_20M on 2.4 GHz.
-    UInt8 rate_id = currentChannel.channel > 14 ? 7 : 8;
-    UInt8 datarate = 0x04; // DESC_RATE6M
-
-    // W1: QSEL and RATE_ID
-    tx_desc[1] = ((UInt32)qsel << 8) | ((UInt32)rate_id << 16);
-
-    // W3: USE_RATE, DISDATAFB
-    tx_desc[3] = (1 << 8) | (1 << 10);
-
-    // W4: DATARATE
-    tx_desc[4] = datarate;
-
-    // W2: SPE_RPT is diagnostic-only. Requesting a firmware C2H report for
-    // every management frame adds receive-side work with no Release consumer.
-#if RTW_DEBUG
-    tx_desc[2] = (1U << 19);
-#endif
-
-    // W6: SW_DEFINE = unique incrementing serial number (sequence)
-    txSeqNum = (txSeqNum + 1) % 64;
-    tx_desc[6] = (txSeqNum << 2) & 0xFC;
-
-    // W8: EN_HWSEQ
-    tx_desc[8] = (1U << 15);
-
-    // Calculate TX descriptor checksum (RTW_TX_DESC_W7_TXDESC_CHECKSUM) over 24 words (48 bytes)
-    tx_desc[7] &= ~0x0000FFFFU; // clear checksum field
-    UInt16 chksum = 0;
-    volatile UInt16* desc_words = (volatile UInt16*)tx_desc;
-    for (int i = 0; i < 24; i++) {
-        chksum ^= desc_words[i];
+    // Rate selection follows the tuned scan channel, not the saved home.
+    const bool band5GHz = scanInProgress ? scanChannel > 14 : currentChannel.channel > 14;
+    const UInt8 reportSequence = nextReportSequence();
+    if (!RTL8822CMgmtQueue::buildDescriptor(
+            slot_virt, buf_desc_bytes,
+            frame, len, slot_dma, band5GHz, reportSequence, RTW_DEBUG != 0)) {
+        IOSimpleLockUnlockEnableInterrupt(mgmtLock, mgmtLockState);
+        return MgmtSubmitResult::InvalidFrame;
     }
-    tx_desc[7] |= chksum;
-
-    // Copy the raw 802.11 frame payload
-    memcpy(slot_virt + 48, frame, len);
-
-    // Two-segment buffer descriptor, matching Linux pci.c:843-847:
-    // BD0: psb_len (ceil of total/128), buf_size=48 (tx_desc header), dma=slot_phys
-    // BD1: buf_size=len (802.11 frame body), dma=slot_phys+48
-    UInt32 total_len = len + 48;
-    UInt32 psb_len = (total_len + 127) / 128; // ceil((48+len)/128)
-    // buf_desc layout per pci.h: [u16 buf_size][u16 psb_len][u32 dma] per entry
-    buf_desc[0] = (48 & 0xFFFF) | (psb_len << 16); // buf_size=48, psb_len
-    buf_desc[1] = slot_dma;                          // DMA-mapped address of tx_desc
-    buf_desc[2] = (len & 0xFFFF);                    // buf_size=len (payload)
-    buf_desc[3] = slot_dma + 48;                     // DMA-mapped address of 802.11 frame
+#if RTW_DEBUG
+    volatile UInt32* tx_desc = (volatile UInt32*)slot_virt;
+#endif
 
 #if RTW_DEBUG
     char tx_mgmt_db[256];
@@ -9544,7 +9839,6 @@ bool RealtekRTL8822C::transmitWifiFrame(const UInt8* frame, UInt32 len, UInt8 qs
              (unsigned int)tx_desc[4], (unsigned int)tx_desc[6],
              (unsigned int)buf_desc[0], (unsigned int)buf_desc[1], (unsigned int)buf_desc[2], (unsigned int)buf_desc[3]);
 
-    RTW_DEBUG_PROPERTY("Debug_MGMT_Last_Desc", tx_mgmt_db);
 #endif
 
     payloadDmaCmd->synchronize(kIODirectionOut);
@@ -9591,16 +9885,28 @@ bool RealtekRTL8822C::transmitWifiFrame(const UInt8* frame, UInt32 len, UInt8 qs
                  (unsigned int)readRfMask(0, 0x18, 0xfffff),
                  (unsigned int)readRfMask(1, 0x18, 0xfffff),
                  (unsigned int)debugMgmtOfdmTxBaseline, descXor, frameHex);
-    RTW_DEBUG_PROPERTY("Debug_MGMT_PreDoorbell", preTx);
 #endif
 
-    wp = (wp + 1) % 128;
-    mgmtWp = wp;
+    // nextSlot/build/commit and the doorbell share mgmtLock. A completion
+    // or lifecycle reset cannot invalidate the slot between these operations.
+    if (!mgmtQueue.commit(wp)) {
+        IOSimpleLockUnlockEnableInterrupt(mgmtLock, mgmtLockState);
+        return MgmtSubmitResult::NotReady;
+    }
+    wp = mgmtQueue.hostIndex();
 
     write16(idx_reg, (UInt16)wp);
     OSSynchronizeIO();
 
-    return true;
+    IOSimpleLockUnlockEnableInterrupt(mgmtLock, mgmtLockState);
+
+#if RTW_DEBUG
+    RTW_DEBUG_PROPERTY("Debug_MGMT_DMA_Addr", dmaDb);
+    RTW_DEBUG_PROPERTY("Debug_MGMT_Last_Desc", tx_mgmt_db);
+    RTW_DEBUG_PROPERTY("Debug_MGMT_PreDoorbell", preTx);
+#endif
+
+    return MgmtSubmitResult::Success;
 }
 
 bool RealtekRTL8822C::sendProbeRequest(const char* ssid) {
@@ -9644,10 +9950,14 @@ bool RealtekRTL8822C::sendProbeRequest(const char* ssid) {
         offset += sizeof(extended2G);
     }
 
-    bool queued = transmitWifiFrame(frame, offset, 18);
-    scanProbeRequests++;
-    if (!queued) scanProbeFailures++;
-    return queued;
+    MgmtSubmitResult result = submitManagementFrame(frame, offset);
+    if (RTL8822CMgmtQueue::retryable(result)) {
+        // Only ring pressure is transient. Retain the same frame for one
+        // bounded retry with a fresh hardware completion sample.
+        IODelay(100);
+        result = submitManagementFrame(frame, offset);
+    }
+    return result == MgmtSubmitResult::Success;
 }
 
 bool RealtekRTL8822C::restoreConnectedScanHome() {
@@ -9662,6 +9972,120 @@ bool RealtekRTL8822C::restoreConnectedScanHome() {
     write32(0x0608, connectedScanOriginalRcr);
     OSSynchronizeIO();
     return channelOk && powerOk;
+}
+
+int RealtekRTL8822C::selectBestBssForSsid(const char* ssid, uint64_t now,
+                                          int* fallbackIdx) const {
+    if (fallbackIdx) *fallbackIdx = -1;
+    if (!ssid || ssid[0] == '\0') return -1;
+
+    int bestFreshUsable = -1;
+    int bestStaleUsable = -1;
+    int bestFallback = -1;
+    for (int i = 0; i < customScanResultsCount; i++) {
+        if (strcmp(customScanResults[i].ssid, ssid) != 0) continue;
+        if (bestFallback < 0 ||
+            customScanResults[i].rssi > customScanResults[bestFallback].rssi) {
+            bestFallback = i;
+        }
+        bool usable = customScanResults[i].security_mode != SECURITY_UNSUPPORTED &&
+                      rtwChannelCanTransmit(customScanResults[i].channel);
+        if (!usable) continue;
+
+        bool fresh = false;
+        if (now != 0 && customScanResults[i].last_seen_time != 0 &&
+            now >= customScanResults[i].last_seen_time) {
+            UInt64 ageNs = kRtwRecentScanMaxAgeNs + 1;
+            absolutetime_to_nanoseconds(
+                now - customScanResults[i].last_seen_time, &ageNs);
+            fresh = ageNs <= kRtwRecentScanMaxAgeNs;
+        }
+        if (fresh) {
+            if (bestFreshUsable < 0 ||
+                customScanResults[i].rssi > customScanResults[bestFreshUsable].rssi) {
+                bestFreshUsable = i;
+            }
+        } else {
+            if (bestStaleUsable < 0 ||
+                customScanResults[i].rssi > customScanResults[bestStaleUsable].rssi) {
+                bestStaleUsable = i;
+            }
+        }
+    }
+    if (fallbackIdx) *fallbackIdx = bestFallback;
+    if (bestFreshUsable >= 0) return bestFreshUsable;
+    if (bestStaleUsable >= 0) return bestStaleUsable;
+    return bestFallback;
+}
+
+UInt8 RealtekRTL8822C::buildDirectedScanChannels(const char* ssid,
+                                                 uint64_t now) {
+    memset(scanDirectedChannels, 0, sizeof(scanDirectedChannels));
+    scanDirectedChannel = 0;
+    scanDirectedChannelCount = 0;
+    int bestIdx = selectBestBssForSsid(ssid, now);
+    if (bestIdx < 0 ||
+        customScanResults[bestIdx].security_mode == SECURITY_UNSUPPORTED ||
+        !rtwChannelCanTransmit(customScanResults[bestIdx].channel)) {
+        return 0;
+    }
+
+    // If a previous directed scan for this SSID already finished after the
+    // cached entry was last observed, or the cached entry is older than 60s,
+    // sweep all channels so an AP that changed channels is still discovered.
+    uint64_t lastSeen = customScanResults[bestIdx].last_seen_time;
+    if (lastDirectedScanCompletedTime != 0 &&
+        strcmp(lastDirectedScanSsid, ssid) == 0 &&
+        lastSeen != 0 && lastDirectedScanCompletedTime > lastSeen) {
+        return 0;
+    }
+    if (now != 0 && lastSeen != 0 && now >= lastSeen) {
+        UInt64 ageNs = 0;
+        absolutetime_to_nanoseconds(now - lastSeen, &ageNs);
+        if (ageNs > 60000000000ULL) return 0;
+    }
+
+    UInt8 primaryCh1 = static_cast<UInt8>(customScanResults[bestIdx].channel);
+    UInt8 primaryCh2 = 0;
+    int secondIdx = -1;
+    for (int i = 0; i < customScanResultsCount; i++) {
+        if (strcmp(customScanResults[i].ssid, ssid) != 0) continue;
+        if (customScanResults[i].security_mode == SECURITY_UNSUPPORTED ||
+            !rtwChannelCanTransmit(customScanResults[i].channel))
+            continue;
+        UInt8 ch = static_cast<UInt8>(customScanResults[i].channel);
+        if (ch == primaryCh1) continue;
+        if (secondIdx < 0 ||
+            customScanResults[i].rssi > customScanResults[secondIdx].rssi) {
+            secondIdx = i;
+            primaryCh2 = ch;
+        }
+    }
+
+    const UInt8 candidates[2] = { primaryCh1, primaryCh2 };
+    UInt8 count = 0;
+    for (UInt32 c = 0; c < 2; c++) {
+        UInt8 ch = candidates[c];
+        if (ch == 0) continue;
+        for (UInt32 index = 0; index < kRtwScanChannelCount; index++) {
+            if (kRtwScanChannels[index].channel == ch) {
+                RTL8822CScanController::Channel entry = {
+                    kRtwScanChannels[index].channel,
+                    kRtwScanChannels[index].active,
+                    static_cast<uint16_t>(
+                        kRtwScanChannels[index].active ? 55 : 110)
+                };
+                if (count < 4) scanDirectedChannels[count++] = entry;
+                if (entry.activeProbe && count < 4)
+                    scanDirectedChannels[count++] = entry;
+                break;
+            }
+        }
+    }
+
+    scanDirectedChannel = count > 0 ? primaryCh1 : 0;
+    scanDirectedChannelCount = count;
+    return count;
 }
 
 void RealtekRTL8822C::clearPendingConnect() {
@@ -9704,48 +10128,80 @@ IOReturn RealtekRTL8822C::runPendingConnect() {
     memset(ssid, 0, sizeof(ssid));
 
     if (result != kIOReturnSuccess) {
-        if (connectionAttemptActive)
+        if (connectionAttemptActive) {
             publishConnectionAttempt("terminal", "failure",
                                      result == kIOReturnNotFound ?
                                         "not-found" : "start-failed");
-        setProperty("DriverStatus",
-                    "Queued connection could not start after scan");
+            setProperty("DriverStatus",
+                        "Queued connection could not start after scan");
+        }
         traceEvent("connect:dequeued-failed");
     }
     return result;
 }
 
 void RealtekRTL8822C::finishConnectedScan(bool cancelled, const char* reason,
-                                       bool restoreHome) {
+                                       bool restoreHome, bool resumeOutput) {
     if (offchannelScanTimer) offchannelScanTimer->cancelTimeout();
-    bool hadHome = scanHasHome;
-    bool restored = true;
-    if (hadHome && restoreHome && connState == CONN_STATE_CONNECTED)
-        restored = restoreConnectedScanHome();
-    else if (ioBase)
-        write32(0x0608, connectedScanOriginalRcr);
-
+    if (scanFinishPending) return;
+    bool hadHome = scanController.mode() == RTL8822CScanController::Mode::Connected;
+    if (scanController.phase() == RTL8822CScanController::Phase::Leave) {
+        scanFinishPending = true;
+        scanFinishCancelled = cancelled;
+        scanFinishRestoreHome = restoreHome;
+        scanFinishResumeOutput = resumeOutput;
+        strlcpy(scanFinishReason, reason ? reason : "scan-cancelled",
+                sizeof(scanFinishReason));
+        if (offchannelScanTimer)
+            offchannelScanTimer->setTimeoutMS(scanController.nextDelayMs());
+        return;
+    }
+    if (cancelled) {
+        scanController.cancel(restoreHome, resumeOutput);
+        if (scanController.phase() == RTL8822CScanController::Phase::Leave) {
+            scanFinishPending = true;
+            scanFinishCancelled = true;
+            scanFinishRestoreHome = restoreHome;
+            scanFinishResumeOutput = resumeOutput;
+            strlcpy(scanFinishReason, reason ? reason : "scan-cancelled",
+                    sizeof(scanFinishReason));
+            if (offchannelScanTimer)
+                offchannelScanTimer->setTimeoutMS(scanController.nextDelayMs());
+            return;
+        }
+    }
+    const bool terminalCancelled =
+        scanController.phase() == RTL8822CScanController::Phase::Cancelled;
+    cancelled = cancelled || terminalCancelled;
+    if (terminalCancelled &&
+        (!reason || strcmp(reason, "complete") == 0 ||
+         strcmp(reason, "scan-cancelled") == 0))
+        reason = scanController.failureName();
+    bool restored = scanController.homeRestored();
     scanInProgress = false;
-    scanHasHome = false;
-    connectedScanPhase = 0;
     publishScanResults();
-    if (!cancelled && restored) clock_get_uptime(&lastScanCompletedTime);
-
-    IOOutputQueue* queue = getOutputQueue();
-    if (queue && restored && interfaceEnabled &&
-        connState == CONN_STATE_CONNECTED && portAuthorized)
-        queue->start();
-
     bool directed = scanDirectedSsid[0] != '\0';
+    if (!cancelled && restored) {
+        clock_get_uptime(&lastScanCompletedTime);
+        if (directed) {
+            lastDirectedScanCompletedTime = lastScanCompletedTime;
+            strlcpy(lastDirectedScanSsid, scanDirectedSsid,
+                    sizeof(lastDirectedScanSsid));
+        }
+    }
+
+    // The core has already closed the scan transaction. A queued connection
+    // below may now program its own RCR/DIG/channel state without later cleanup
+    // from this scan overwriting it.
     char scanDb[320];
     snprintf(scanDb, sizeof(scanDb),
              "available=1 active=0 mode=%s result=%s reason=%s restored=%d directed=%d count=%d probes=%u probe_fail=%u passive=%u home=%u/%u/%u idx=%u",
              hadHome ? "connected" : "disconnected",
              cancelled ? "cancelled" : "complete", reason ? reason : "none",
              restored ? 1 : 0, directed ? 1 : 0, customScanResultsCount,
-             (unsigned int)scanProbeRequests,
-             (unsigned int)scanProbeFailures,
-             (unsigned int)scanPassiveDwells,
+             (unsigned int)scanController.probeRequests(),
+             (unsigned int)scanController.probeFailures(),
+             (unsigned int)scanController.passiveDwells(),
              (unsigned int)connectedScanHomePrimary,
              (unsigned int)connectedScanHomeCenter,
              connectedScanHomeBandwidth == 2 ? 80U :
@@ -9754,6 +10210,7 @@ void RealtekRTL8822C::finishConnectedScan(bool cancelled, const char* reason,
     publishConnectedScanState(scanDb);
     memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
     scanDirectedChannel = 0;
+    scanDirectedChannelCount = 0;
     if (!cancelled && restored && hadHome && connState == CONN_STATE_CONNECTED) {
         setProperty("WiFiStatus", "Connected");
         setProperty("DriverStatus", customScanResultsCount > 0 ?
@@ -9792,43 +10249,57 @@ void RealtekRTL8822C::finishConnectedScan(bool cancelled, const char* reason,
             clearPendingConnect();
         }
     }
+    scanFinishPending = false;
+    scanFinishCancelled = false;
+    memset(scanFinishReason, 0, sizeof(scanFinishReason));
 }
 
 bool RealtekRTL8822C::startConnectedScan() {
     bool connected = connState == CONN_STATE_CONNECTED && portAuthorized;
     bool disconnected = connState == CONN_STATE_DISCONNECTED;
     if (!offchannelScanTimer || scanInProgress ||
+        scanHardwareClosureUnknown ||
         (!connected && !disconnected))
         return false;
 
-    scanHasHome = connected;
     connectedScanOriginalRcr = read32(0x0608);
     connectedScanHomePrimary = connected ? (UInt32)targetChannel : 0;
     connectedScanHomeCenter = connected ? (UInt32)targetCenterChannel : 0;
     connectedScanHomeBandwidth = connected ? targetBandwidth : 0;
     connectedScanHomePrimaryIndex = connected ? targetPrimaryChannelIndex : 0;
     pruneScanResults(300000000000ULL);
-    connectedScanIndex = 0;
-    connectedScanEndIndex = kRtwScanChannelCount;
-    if (scanDirectedChannel != 0) {
+    const RTL8822CScanController::Channel* channels = scanControllerChannels;
+    UInt32 count = kRtwScanChannelCount;
+    if (scanDirectedChannelCount != 0) {
+        channels = scanDirectedChannels;
+        count = scanDirectedChannelCount;
+    } else if (scanDirectedChannel != 0) {
         for (UInt32 index = 0; index < kRtwScanChannelCount; index++) {
             if (kRtwScanChannels[index].channel == scanDirectedChannel) {
-                connectedScanIndex = index;
-                connectedScanEndIndex = index + 1;
+                channels = scanControllerChannels + index;
+                count = 1;
                 break;
             }
         }
     }
-    connectedScanPhase = 1; // drain BEQ before the first excursion
-    connectedScanDrainRetries = 0;
-    scanProbeRequests = 0;
-    scanProbeFailures = 0;
-    scanPassiveDwells = 0;
     lastScanCompletedTime = 0;
     scanInProgress = true;
 
-    IOOutputQueue* queue = getOutputQueue();
-    if (connected && queue) queue->stop();
+    RTL8822CScanController::HardwareOperations hardware = {
+        scanControllerEnter, scanControllerDrain, scanControllerTune,
+        scanControllerProbe, scanControllerRestoreHome, scanControllerLeave,
+        scanControllerPollLeave, this
+    };
+    RTL8822CScanController::TransportOperations transport = {scanTransportPause, this};
+    if (!scanController.begin(connected ? RTL8822CScanController::Mode::Connected :
+                              RTL8822CScanController::Mode::Disconnected,
+                              channels,
+                              static_cast<UInt8>(count), hardware, transport)) {
+        scanInProgress = false;
+        setProperty("DriverStatus", "Scan rejected: hardware scan transition failed");
+        return false;
+    }
+
     if (!connected) setProperty("WiFiStatus", "Scanning");
     setProperty("DriverStatus", scanDirectedSsid[0] ?
                 "Directed asynchronous scan started" :
@@ -9847,13 +10318,277 @@ bool RealtekRTL8822C::startConnectedScan() {
     publishConnectedScanState(scanDb);
     traceEvent(connected ? "scan:connected-start" :
                            "scan:disconnected-start");
-    offchannelScanTimer->setTimeoutMS(1);
+    offchannelScanTimer->setTimeoutMS(scanController.nextDelayMs());
     return true;
+}
+
+bool RealtekRTL8822C::enterScanHardware(bool connected) {
+    if (!ioBase) return false;
+    if (scanHardwareActive) return true;
+    scanSavedRcr = read32(0x0608);
+    scanSavedDigi = read32(0x1d70);
+    /* Match rtw_core_scan_start(): leave low-power state and maximize
+       receiver coverage while the channel plan is active. */
+    if (hardwareSuspended || !interfaceEnabled) return false;
+    write32(0x0608, (scanSavedRcr | 0x0fU) & ~((1U << 6) | (1U << 7)));
+    write32Mask(0x1d70, 0x7f, 0x1c);
+    write32Mask(0x1d70, 0x7f00, 0x1c);
+    if (!sendScanFirmwareNotify(true)) {
+        write32(0x0608, scanSavedRcr);
+        write32(0x1d70, scanSavedDigi);
+        OSSynchronizeIO();
+        return false;
+    }
+    OSSynchronizeIO();
+    scanHardwareActive = true;
+    (void)connected;
+    return true;
+}
+
+RTL8822CScanController::LeaveResult RealtekRTL8822C::leaveScanHardware(bool completed) {
+    if (scanHardwareClosureUnknown || !ioBase)
+        return RTL8822CScanController::LeaveResult::Failed;
+    if (!scanHardwareActive)
+        return RTL8822CScanController::LeaveResult::Closed;
+    // Match rtw_core_scan_complete(): restore the receiver/DIG state before
+    // closing the firmware scan transaction. A pending association may start
+    // immediately after leave() returns, so the register writes must be
+    // visible before the finish notification is submitted.
+    write32(0x1d70, scanSavedDigi);
+    write32(0x0608, scanSavedRcr);
+    OSSynchronizeIO();
+    (void)completed;
+    if (!scanFirmwareNotifyActive) {
+        scanHardwareActive = false;
+        return RTL8822CScanController::LeaveResult::Closed;
+    }
+    scanFirmwareFinishPolls = 0;
+    scanFirmwareFinishPending = false;
+    if (!sendScanFirmwareNotify(false)) {
+        scanHardwareClosureUnknown = true;
+        scanHardwareActive = false;
+        return RTL8822CScanController::LeaveResult::Failed;
+    }
+    return pollScanHardwareLeave();
+}
+
+RTL8822CScanController::LeaveResult RealtekRTL8822C::pollScanHardwareLeave() {
+    if (scanHardwareClosureUnknown)
+        return RTL8822CScanController::LeaveResult::Failed;
+    if (!scanHardwareActive)
+        return RTL8822CScanController::LeaveResult::Closed;
+    if (!scanFirmwareFinishPending) {
+        // The C2H completion may have arrived before the first poll.
+        scanHardwareActive = false;
+        scanFirmwareNotifyActive = false;
+        return RTL8822CScanController::LeaveResult::Closed;
+    }
+    if (++scanFirmwareFinishPolls < 10)
+        return RTL8822CScanController::LeaveResult::Pending;
+    // Linux bounds SCAN_NOTIFY_TIMEOUT to 10 ms. Keep output stopped and
+    // publish cancellation when C2H 0x38 never closes the transaction.
+    scanHardwareClosureUnknown = true;
+    scanHardwareActive = false;
+    traceEvent("scan:fw-finish-timeout");
+    return RTL8822CScanController::LeaveResult::Failed;
+}
+
+void RealtekRTL8822C::resetScanAfterPowerOff(bool hardwareReset) {
+    lastScanCompletedTime = 0;
+    lastDirectedScanCompletedTime = 0;
+    memset(lastDirectedScanSsid, 0, sizeof(lastDirectedScanSsid));
+    memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
+    scanDirectedChannel = 0;
+    scanDirectedChannelCount = 0;
+    if (beqLock) {
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(beqLock);
+        scanOutputPaused = false;
+        IOSimpleLockUnlockEnableInterrupt(beqLock, state);
+    } else {
+        scanOutputPaused = false;
+    }
+    if (scanInProgress) {
+        scanInProgress = false;
+        if (offchannelScanTimer) offchannelScanTimer->cancelTimeout();
+        scanFinishPending = false;
+        scanFinishCancelled = false;
+        memset(scanFinishReason, 0, sizeof(scanFinishReason));
+        scanController = RTL8822CScanController();
+        if (hardwareReset) {
+            scanHardwareActive = false;
+            scanHardwareClosureUnknown = false;
+            scanFirmwareFinishPending = false;
+            scanFirmwareFinishPolls = 0;
+            scanFirmwareNotifyActive = false;
+        } else {
+            scanHardwareClosureUnknown = true;
+        }
+    }
+}
+
+bool RealtekRTL8822C::sendScanFirmwareNotify(bool start) {
+    if (!ioBase || scanHardwareClosureUnknown) return false;
+    if (rtw8822c_fw_len < RtwFirmwareProtocol::kHeaderSize) return true;
+    // Linux gates 0x59 on a signed firmware feature bit. Older images remain
+    // scan-compatible; they simply do not receive the optional notification.
+    if (!RtwFirmwareProtocol::hasScanNotifyFeature(
+            rtw8822c_fw, static_cast<size_t>(rtw8822c_fw_len))) return true;
+    if (!start && !scanFirmwareNotifyActive) return true;
+    UInt8 h2c[8] = {0};
+    const UInt32 command = RtwFirmwareProtocol::scanNotifyCommand(start);
+    if (!RtwFirmwareProtocol::writeLe32(h2c, sizeof(h2c), 0, command))
+        return false;
+    if (!start) {
+        // Arm the C2H completion state before the doorbell. The interrupt path
+        // may observe 0x38 before sendH2CCommand() returns.
+        scanFirmwareFinishPending = true;
+        scanFirmwareFinishPolls = 0;
+    }
+    bool sent = sendH2CCommand(h2c);
+    if (sent) {
+        scanFirmwareNotifyActive = start;
+        if (start) {
+            scanDensityValid = false;
+        }
+    } else if (!start) {
+        scanFirmwareFinishPending = false;
+    }
+    traceEvent(start ? (sent ? "scan:fw-start" : "scan:fw-start-failed") :
+                      (sent ? "scan:fw-finish" : "scan:fw-finish-failed"));
+    return sent;
+}
+
+bool RealtekRTL8822C::scanControllerEnter(
+    void* context, RTL8822CScanController::Mode mode) {
+    return static_cast<RealtekRTL8822C*>(context)->enterScanHardware(
+        mode == RTL8822CScanController::Mode::Connected);
+}
+
+RTL8822CScanController::DrainResult RealtekRTL8822C::scanControllerDrain(
+    void* context) {
+    RealtekRTL8822C* self = static_cast<RealtekRTL8822C*>(context);
+    if (!self->ioBase || self->hardwareSuspended || !self->interfaceEnabled)
+        return RTL8822CScanController::DrainResult::Failed;
+    if (self->scanController.mode() == RTL8822CScanController::Mode::Connected)
+        self->updateBeqCompletion();
+    UInt32 beqOutstanding = 0;
+    if (self->scanController.mode() == RTL8822CScanController::Mode::Connected &&
+        self->beqLock) {
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(self->beqLock);
+        beqOutstanding = self->beqOutstanding;
+        IOSimpleLockUnlockEnableInterrupt(self->beqLock, state);
+    }
+    bool mgmtBusy = !self->managementQueueEmpty();
+    if (beqOutstanding != 0 || mgmtBusy)
+        return RTL8822CScanController::DrainResult::Busy;
+    return RTL8822CScanController::DrainResult::Ready;
+}
+
+bool RealtekRTL8822C::scanControllerTuneChannel(
+    const RTL8822CScanController::Channel& channel) {
+    scanChannel = channel.primary;
+    UInt32 flags = channel.primary > 14 ? APPLE80211_C_FLAG_5GHZ :
+                                           APPLE80211_C_FLAG_2GHZ;
+    write32(0x0608, (connectedScanOriginalRcr | 0x0fU) &
+                    ~((1U << 6) | (1U << 7)));
+    if (scanController.mode() != RTL8822CScanController::Mode::Connected ||
+        channel.primary != connectedScanHomePrimary) {
+        if (!setChannelHw(channel.primary, flags | APPLE80211_C_FLAG_20MHZ,
+                          0, 0, true)) return false;
+    }
+    if (!channel.activeProbe) {
+        return true;
+    }
+    bool txReady = channel.primary <= 14 ||
+        (scanController.mode() == RTL8822CScanController::Mode::Connected &&
+         channel.primary == connectedScanHomePrimary) ||
+        configure5GTxPower(channel.primary, channel.primary, 0, false);
+    return txReady;
+}
+
+
+bool RealtekRTL8822C::scanControllerTune(
+    void* context, const RTL8822CScanController::Channel& channel) {
+    return static_cast<RealtekRTL8822C*>(context)->scanControllerTuneChannel(channel);
+}
+
+bool RealtekRTL8822C::scanControllerProbe(void* context) {
+    RealtekRTL8822C* self = static_cast<RealtekRTL8822C*>(context);
+    return self->sendProbeRequest(self->scanDirectedSsid[0] ?
+                                  self->scanDirectedSsid : nullptr);
+}
+
+bool RealtekRTL8822C::scanControllerRestoreHome(void* context) {
+    return static_cast<RealtekRTL8822C*>(context)->restoreConnectedScanHome();
+}
+
+RTL8822CScanController::LeaveResult RealtekRTL8822C::scanControllerLeave(
+    void* context, bool completed) {
+    return static_cast<RealtekRTL8822C*>(context)->leaveScanHardware(completed);
+}
+
+RTL8822CScanController::LeaveResult RealtekRTL8822C::scanControllerPollLeave(
+    void* context) {
+    return static_cast<RealtekRTL8822C*>(context)->pollScanHardwareLeave();
+}
+
+void RealtekRTL8822C::scanTransportPause(void* context, bool paused) {
+    RealtekRTL8822C* self = static_cast<RealtekRTL8822C*>(context);
+    bool resumeStalled = false;
+    if (self->beqLock) {
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(self->beqLock);
+        self->scanOutputPaused = paused;
+        if (!paused) {
+            self->updateBeqCompletionLocked();
+            if (self->beqQueueStalled && self->beqOutstanding < 251) {
+                self->beqQueueStalled = false;
+                resumeStalled = true;
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(self->beqLock, state);
+    } else {
+        self->scanOutputPaused = paused;
+    }
+    IOOutputQueue* queue = self->getOutputQueue();
+    if (!queue) return;
+    if (paused) {
+        queue->stop();
+    } else if (self->hardwareReady && !self->hardwareSuspended &&
+               self->interfaceEnabled &&
+               self->connState == CONN_STATE_CONNECTED &&
+               self->portAuthorized) {
+        queue->start();
+        if (resumeStalled)
+            queue->service(IOBasicOutputQueue::kServiceAsync);
+    }
 }
 
 void RealtekRTL8822C::advanceConnectedScan(IOTimerEventSource* sender) {
     if (!scanInProgress || !sender) return;
-    bool stateValid = scanHasHome ?
+    bool connected = scanController.mode() == RTL8822CScanController::Mode::Connected;
+    const auto previous = scanController.phase();
+    // Once cancellation has entered the asynchronous Leave phase, finish
+    // polling the firmware transaction even if interface/link state has
+    // already changed. A stale state gate here would strand Leave forever.
+    if (scanFinishPending && previous == RTL8822CScanController::Phase::Leave) {
+        (void)scanController.advance();
+        if (scanController.phase() == RTL8822CScanController::Phase::Leave) {
+            sender->setTimeoutMS(scanController.nextDelayMs());
+            return;
+        }
+        const bool failed = scanController.phase() == RTL8822CScanController::Phase::Cancelled &&
+                            scanController.failure() == RTL8822CScanController::Failure::Leave;
+        const char* finishReason = failed ? scanController.failureName() : scanFinishReason;
+        const bool finishCancelled = scanFinishCancelled || failed;
+        const bool finishRestore = scanFinishRestoreHome;
+        const bool finishResume = scanFinishResumeOutput;
+        scanFinishPending = false;
+        // The core is terminal after Leave; publish exactly once without
+        // re-entering cancel()/leave().
+        finishConnectedScan(finishCancelled, finishReason, finishRestore, finishResume);
+        return;
+    }
+    bool stateValid = connected ?
         (connState == CONN_STATE_CONNECTED && portAuthorized) :
         connState == CONN_STATE_DISCONNECTED;
     if (hardwareSuspended || !interfaceEnabled || !stateValid) {
@@ -9861,103 +10596,48 @@ void RealtekRTL8822C::advanceConnectedScan(IOTimerEventSource* sender) {
         return;
     }
 
-    if (connectedScanPhase == 1) { // drain
-        if (scanHasHome) updateBeqCompletion();
-        UInt32 outstanding = 0;
-        if (scanHasHome && beqLock) {
-            IOInterruptState interruptState = IOSimpleLockLockDisableInterrupt(beqLock);
-            outstanding = beqOutstanding;
-            IOSimpleLockUnlockEnableInterrupt(beqLock, interruptState);
-        }
-        if (outstanding != 0) {
-            if (++connectedScanDrainRetries >= 40) {
-                finishConnectedScan(true, "beq-drain-timeout", true);
-                return;
-            }
-            sender->setTimeoutMS(5);
-            return;
-        }
-        connectedScanDrainRetries = 0;
-        if (connectedScanIndex >= connectedScanEndIndex) {
-            finishConnectedScan(false, "complete", scanHasHome);
-            return;
-        }
-
-        const RtwScanChannel& scanTarget = kRtwScanChannels[connectedScanIndex];
-        UInt32 channel = scanTarget.channel;
-        scanChannel = channel;
-        UInt32 promiscuousRcr = (connectedScanOriginalRcr | 0x0fU) &
-                                ~((1U << 6) | (1U << 7));
-        write32(0x0608, promiscuousRcr);
-        if (!scanHasHome || channel != connectedScanHomePrimary) {
-            UInt32 flags = channel > 14 ? APPLE80211_C_FLAG_5GHZ :
-                                         APPLE80211_C_FLAG_2GHZ;
-            if (!setChannelHw(channel, flags | APPLE80211_C_FLAG_20MHZ,
-                              0, 0, true)) {
-                finishConnectedScan(true, "offchannel-program-failed", scanHasHome);
-                return;
-            }
-        }
-        if (scanTarget.active) {
-            bool txReady = channel <= 14 ||
-                           (scanHasHome && channel == connectedScanHomePrimary) ||
-                           configure5GTxPower(channel, channel, 0, false);
-            if (!txReady) {
-                finishConnectedScan(true, "probe-tx-power-failed", scanHasHome);
-                return;
-            }
-            sendProbeRequest(scanDirectedSsid[0] ? scanDirectedSsid : nullptr);
-        } else {
-            scanPassiveDwells++;
-        }
-        connectedScanPhase = 2; // off-channel dwell
-        UInt32 dwellMs = scanTarget.active ? 55U : 110U;
+    if (!scanController.advance()) {
+        // A terminal core transition has already performed leave/cleanup.
+        // Publish it exactly once; stale timer callbacks must not call
+        // cancel() a second time.
+        if (scanController.phase() == RTL8822CScanController::Phase::Cancelled)
+            finishConnectedScan(true, scanController.failureName(), false);
+        else
+            finishConnectedScan(true, scanController.failureName(), true);
+        return;
+    }
+    if (scanController.phase() == RTL8822CScanController::Phase::Leave) {
+        sender->setTimeoutMS(scanController.nextDelayMs());
+        return;
+    }
+    const auto phase = scanController.phase();
+    if (phase == RTL8822CScanController::Phase::Complete) {
+        finishConnectedScan(false, "complete", false);
+        return;
+    }
+    if (phase == RTL8822CScanController::Phase::Cancelled) {
+        finishConnectedScan(true, scanController.failureName(), false);
+        return;
+    }
+    if (phase != previous && phase == RTL8822CScanController::Phase::Dwell) {
+        const auto* channel = scanController.channel();
         char scanDb[192];
         snprintf(scanDb, sizeof(scanDb),
                  "available=1 active=1 mode=%s phase=dwell channel=%u index=%u/%u probe=%s dwell_ms=%u home=%u/%u/%u",
-                 scanHasHome ? "connected" : "disconnected",
-                 (unsigned int)channel, (unsigned int)(connectedScanIndex + 1),
-                 (unsigned int)connectedScanEndIndex,
-                 scanTarget.active ? "active" : "passive",
-                 (unsigned int)dwellMs,
+                 connected ? "connected" : "disconnected",
+                 (unsigned int)channel->primary, (unsigned int)(scanController.index() + 1),
+                 (unsigned int)scanController.count(),
+                 channel->activeProbe ? "active" : "passive",
+                 (unsigned int)scanController.nextDelayMs(),
                  (unsigned int)connectedScanHomePrimary,
                  (unsigned int)connectedScanHomeCenter,
                  connectedScanHomeBandwidth == 2 ? 80U :
                  (connectedScanHomeBandwidth == 1 ? 40U : 20U));
         publishConnectedScanState(scanDb);
-        sender->setTimeoutMS(dwellMs);
-        return;
-    }
-
-    if (connectedScanPhase == 2) { // return home after every dwell
-        if (!scanHasHome) {
-            connectedScanIndex++;
-            connectedScanPhase = 1;
-            sender->setTimeoutMS(1);
-            return;
-        }
-        if (!restoreConnectedScanHome()) {
-            finishConnectedScan(true, "home-restore-failed", true);
-            return;
-        }
-        IOOutputQueue* queue = getOutputQueue();
-        if (queue) queue->start();
-        connectedScanPhase = 3;
+    } else if (phase != previous && phase == RTL8822CScanController::Phase::Home) {
         publishConnectedScanState("available=1 active=1 phase=home");
-        sender->setTimeoutMS(65);
-        return;
     }
-
-    if (connectedScanPhase == 3) { // home-channel service window
-        IOOutputQueue* queue = getOutputQueue();
-        if (queue) queue->stop();
-        connectedScanIndex++;
-        connectedScanPhase = 1;
-        sender->setTimeoutMS(1);
-        return;
-    }
-
-    finishConnectedScan(true, "invalid-phase", true);
+    sender->setTimeoutMS(scanController.nextDelayMs());
 }
 
 void RealtekRTL8822C::connectedScanTimerFired(OSObject* owner,
@@ -9984,7 +10664,9 @@ void RealtekRTL8822C::publishScanResults() {
         else
             snprintf(signalText, sizeof(signalText), "%ddBm", customScanResults[i].rssi);
         const char* security = customScanResults[i].security_mode == SECURITY_WPA2 ? "WPA2" :
-                               (customScanResults[i].security_mode == SECURITY_WPA ? "WPA" : "Open");
+                               (customScanResults[i].security_mode == SECURITY_WPA ? "WPA" :
+                                (customScanResults[i].security_mode == SECURITY_UNSUPPORTED ?
+                                 "Unsupported" : "Open"));
         snprintf(entry, sizeof(entry), "\n  - %s (%s, ch=%d) [Signal: %s, BSSID: %02x:%02x:%02x:%02x:%02x:%02x]",
                  customScanResults[i].hidden ? "<Hidden>" : customScanResults[i].ssid,
                  security,
@@ -10062,7 +10744,6 @@ int RealtekRTL8822C::extractRxSignalDbm(const UInt8* phyStatus, UInt32 phyStatus
 
 void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len, int signalDbm) {
     if (!frame || len < 24) {
-        RTW_DEBUG_PROPERTY("Debug_Scan_Parse", "rejected: null or truncated 802.11 header");
         return;
     }
     UInt8 fc0 = frame[0];
@@ -10086,15 +10767,19 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
     UInt32 ie_offset = 36;
     char ssid[33] = {0};
     int channel = 0;
-    bool is_secure = false;
+    bool privacy = (frame[34] & 0x10U) != 0;
     bool supports_cck = false;
     bool supports_ht = false;
     bool supports_vht = false;
     bool supports_wmm = false;
-    UInt8 security_mode = SECURITY_OPEN;
     UInt8 rsn_ie_len = 0;
     UInt8 rsn_ie[64];
     memset(rsn_ie, 0, sizeof(rsn_ie));
+    UInt8 wpa_ie_len = 0;
+    UInt8 wpa_ie[64];
+    memset(wpa_ie, 0, sizeof(wpa_ie));
+    bool has_rsn_ie = false;
+    bool has_wpa_ie = false;
     UInt16 ht_cap_info = 0;
     UInt8 ht_ampdu_params = 0;
     UInt8 ht_mcs0 = 0;
@@ -10115,7 +10800,7 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
         UInt8 ie_len = frame[ie_offset + 1];
 
         if (ie_offset + 2 + ie_len > len) {
-            break;
+            return;
         }
 
         const UInt8* ie_val = frame + ie_offset + 2;
@@ -10155,8 +10840,7 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
             vht_center_segment0 = ie_val[1];
             vht_center_segment1 = ie_val[2];
         } else if (ie_id == 48) {
-            is_secure = true;
-            security_mode = SECURITY_WPA2;
+            has_rsn_ie = true;
             if ((UInt32)ie_len + 2U <= sizeof(rsn_ie)) {
                 rsn_ie_len = (UInt8)(ie_len + 2);
                 memcpy(rsn_ie, frame + ie_offset, rsn_ie_len);
@@ -10166,11 +10850,10 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
         } else if (ie_id == 221 && ie_len >= 4 &&
                    ie_val[0] == 0x00 && ie_val[1] == 0x50 && ie_val[2] == 0xF2) {
             if (ie_val[3] == 0x01) {
-                is_secure = true; // WPA
-                if (security_mode == SECURITY_OPEN) security_mode = SECURITY_WPA;
-                if (rsn_ie_len == 0) {
-                    rsn_ie_len = (UInt8)((ie_len + 2) > sizeof(rsn_ie) ? sizeof(rsn_ie) : (ie_len + 2));
-                    memcpy(rsn_ie, frame + ie_offset, rsn_ie_len);
+                has_wpa_ie = true;
+                if ((UInt32)ie_len + 2U <= sizeof(wpa_ie)) {
+                    wpa_ie_len = (UInt8)(ie_len + 2);
+                    memcpy(wpa_ie, frame + ie_offset, wpa_ie_len);
                 }
             } else if (ie_val[3] == 0x02 && ie_len >= 7 &&
                        (ie_val[4] == 0x00 || ie_val[4] == 0x01) && ie_val[5] == 0x01) {
@@ -10180,6 +10863,13 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
 
         ie_offset += 2 + ie_len;
     }
+    if (ie_offset != len) return;
+
+    RtwWpaCapabilities capabilities = rtwChooseWpaCapabilities(
+        rsn_ie, rsn_ie_len, wpa_ie, wpa_ie_len);
+    UInt8 security_mode = rtwClassifyBssSecurity(
+        privacy, has_rsn_ie, has_wpa_ie, capabilities);
+    bool is_secure = security_mode != SECURITY_OPEN;
 
     // 5 GHz beacons commonly omit the DS Parameter Set element.
     if (channel == 0)
@@ -10210,14 +10900,33 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
                 customScanResults[i].rssi = oldSignal >= -120 ?
                     (oldSignal * 3 + signalDbm) / 4 : signalDbm;
             }
+            if (!has_rsn_ie && !has_wpa_ie && customScanResults[i].is_secure) {
+                is_secure = customScanResults[i].is_secure;
+                security_mode = customScanResults[i].security_mode;
+            } else if (!has_rsn_ie && customScanResults[i].has_rsn_ie &&
+                       customScanResults[i].is_secure) {
+                // Some APs omit RSN from an individual beacon/probe frame.
+                // Retain the previously validated RSN advertisement instead
+                // of downgrading a mixed BSS to legacy WPA.
+                is_secure = customScanResults[i].is_secure;
+                security_mode = customScanResults[i].security_mode;
+            }
             customScanResults[i].is_secure = is_secure;
             customScanResults[i].supports_cck = supports_cck;
             customScanResults[i].supports_ht = supports_ht;
             customScanResults[i].supports_vht = supports_vht;
             customScanResults[i].supports_wmm = supports_wmm;
             customScanResults[i].security_mode = security_mode;
-            customScanResults[i].rsn_ie_len = rsn_ie_len;
-            memcpy(customScanResults[i].rsn_ie, rsn_ie, sizeof(rsn_ie));
+            if (has_rsn_ie) {
+                customScanResults[i].rsn_ie_len = rsn_ie_len;
+                memcpy(customScanResults[i].rsn_ie, rsn_ie, sizeof(rsn_ie));
+                customScanResults[i].has_rsn_ie = true;
+            }
+            if (has_wpa_ie) {
+                customScanResults[i].wpa_ie_len = wpa_ie_len;
+                memcpy(customScanResults[i].wpa_ie, wpa_ie, sizeof(wpa_ie));
+                customScanResults[i].has_wpa_ie = true;
+            }
             customScanResults[i].ht_cap_info = ht_cap_info;
             customScanResults[i].ht_ampdu_params = ht_ampdu_params;
             customScanResults[i].ht_mcs0 = ht_mcs0;
@@ -10270,6 +10979,10 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
         res.security_mode = security_mode;
         res.rsn_ie_len = rsn_ie_len;
         memcpy(res.rsn_ie, rsn_ie, sizeof(rsn_ie));
+        res.wpa_ie_len = wpa_ie_len;
+        memcpy(res.wpa_ie, wpa_ie, sizeof(wpa_ie));
+        res.has_rsn_ie = has_rsn_ie;
+        res.has_wpa_ie = has_wpa_ie;
         res.ht_cap_info = ht_cap_info;
         res.ht_ampdu_params = ht_ampdu_params;
         res.ht_mcs0 = ht_mcs0;
@@ -10286,21 +10999,7 @@ void RealtekRTL8822C::parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len,
         res.vht_center_segment1 = vht_center_segment1;
         clock_get_uptime(&res.last_seen_time);
 
-        char parseDb[256];
-        snprintf(parseDb, sizeof(parseDb), "added: SSID='%s' BSSID=%02x:%02x:%02x:%02x:%02x:%02x ch=%d signal=%d secure=%d ht=%d vht=%d wmm=%d cap=%04x ampdu=%02x mcs=%02x/%02x op=%02x vhtmap=%04x/%04x vhtop=%u/%u/%u count=%d",
-                 hidden ? "<Hidden>" : ssid,
-                 bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], channel,
-                 res.rssi, is_secure,
-                 supports_ht ? 1 : 0, supports_vht ? 1 : 0, supports_wmm ? 1 : 0,
-                 ht_cap_info, ht_ampdu_params, ht_mcs0, ht_mcs1, ht_operation_info,
-                 vht_rx_mcs_map, vht_tx_mcs_map, vht_channel_width,
-                 vht_center_segment0, vht_center_segment1,
-                 replacing ? customScanResultsCount : customScanResultsCount + 1);
-        RTW_DEBUG_PROPERTY("Debug_Scan_Parse", parseDb);
-
         if (!replacing) customScanResultsCount++;
-    } else {
-        RTW_DEBUG_PROPERTY("Debug_Scan_Parse", "list full; no replaceable entry");
     }
 }
 
@@ -10816,7 +11515,7 @@ void RealtekRTL8822C::disconnectFromNetwork(const char* reason, bool sendDeauth)
         memcpy(frame + 16, currentBssid, 6);
         frame[24] = 0x03; // STA is leaving
         frame[25] = 0x00;
-        bool queued = transmitWifiFrame(frame, sizeof(frame), 18);
+        bool queued = (submitManagementFrame(frame, sizeof(frame)) == MgmtSubmitResult::Success);
         if (queued && !waitForMgmtQueueEmpty(100000)) {
             resetMgmtQueue("deauth-completion-timeout");
         }
@@ -10850,6 +11549,7 @@ void RealtekRTL8822C::disconnectFromNetwork(const char* reason, bool sendDeauth)
         beqWp = beqRp;
         beqLastHwRp = beqRp;
         beqQueueStalled = false;
+        scanOutputPaused = false;
         write16(0x03A8, (UInt16)beqWp);
         UInt32 txdmaStatus = read32(0x0210);
         if (txdmaStatus) write32(0x0210, txdmaStatus);
@@ -11041,7 +11741,7 @@ bool RealtekRTL8822C::sendAuthRequest() {
 
     connState = CONN_STATE_CONNECTING_AUTH;
     authPhaseAttemptId = connectionAttemptGeneration;
-    bool queued = transmitWifiFrame(frame, 30, 18); // Use QSEL=18 (MGMTQ)
+    bool queued = (submitManagementFrame(frame, 30) == MgmtSubmitResult::Success); // Use QSEL=18 (MGMTQ)
     if (queued && connectionAttemptActive)
         publishConnectionAttempt("authenticating", "pending", "none");
     traceEvent(queued ? "auth:tx-queued" : "auth:tx-queue-failed");
@@ -11253,28 +11953,47 @@ bool RealtekRTL8822C::sendAssocRequest() {
 
     connState = CONN_STATE_CONNECTING_ASSOC;
     assocPhaseAttemptId = connectionAttemptGeneration;
-    bool queued = transmitWifiFrame(frame, offset, 18); // Use QSEL=18 (MGMTQ)
+    bool queued = (submitManagementFrame(frame, offset) == MgmtSubmitResult::Success); // Use QSEL=18 (MGMTQ)
     if (queued && connectionAttemptActive)
         publishConnectionAttempt("associating", "pending", "none");
     traceEvent(queued ? "assoc:tx-queued" : "assoc:tx-queue-failed");
     return queued;
 }
 
+bool RealtekRTL8822C::managementQueueEmpty() {
+    if (!ioBase || !mgmtLock) return false;
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(mgmtLock);
+    mgmtQueue.observeHardware(read32(0x03b0));
+    bool empty = mgmtQueue.empty();
+    IOSimpleLockUnlockEnableInterrupt(mgmtLock, state);
+    return empty;
+}
+
+void RealtekRTL8822C::resetMgmtQueueAccounting() {
+    if (!mgmtLock) {
+        mgmtQueue.reset();
+        return;
+    }
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(mgmtLock);
+    mgmtQueue.reset();
+    IOSimpleLockUnlockEnableInterrupt(mgmtLock, state);
+}
+
 bool RealtekRTL8822C::waitForMgmtQueueEmpty(UInt32 timeoutUs) {
     UInt32 waited = 0;
-    while (waited <= timeoutUs) {
-        UInt32 idx = read32(0x03b0);
-        UInt32 hwRp = (idx >> 16) & 0x0fff;
-        hwRp %= 128;
-        mgmtRp = hwRp;
-        if (hwRp == mgmtWp) return true;
-        IODelay(20);
-        waited += 20;
+    for (;;) {
+        if (managementQueueEmpty()) return true;
+        if (waited >= timeoutUs) return false;
+        const UInt32 remaining = timeoutUs - waited;
+        const UInt32 delay = remaining < 20U ? remaining : 20U;
+        IODelay(delay);
+        waited += delay;
     }
-    return false;
 }
 
 void RealtekRTL8822C::resetMgmtQueue(const char* reason) {
+    if (!ioBase || !mgmtLock) return;
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(mgmtLock);
     UInt32 before = read32(0x03b0);
     UInt8 savedPause = read8(0x0522);
     write8(0x0522, savedPause | (1U << 6));
@@ -11285,16 +12004,19 @@ void RealtekRTL8822C::resetMgmtQueue(const char* reason) {
     const UInt32 resetMask = (1U << 17) | (1U << 1);
     write32(0x039c, resetMask);
     OSSynchronizeIO();
-    mgmtWp = 0;
-    mgmtRp = 0;
+    mgmtQueue.reset();
     write16(0x03b0, 0);
     write8(0x0522, savedPause);
     OSSynchronizeIO();
 
+    UInt32 after = read32(0x03b0);
+    debugMgmtShadowValid = false;
+    IOSimpleLockUnlockEnableInterrupt(mgmtLock, state);
+
     char db[192];
     snprintf(db, sizeof(db), "reason=%s reset=%08x idx=%08x->%08x wp=0 rp=0",
              reason ? reason : "unknown", (unsigned int)resetMask,
-             (unsigned int)before, (unsigned int)read32(0x03b0));
+             (unsigned int)before, (unsigned int)after);
     RTW_DEBUG_PROPERTY("Debug_MGMT_Recovery", db);
     traceEvent("mgmt:queue-reset");
 }
@@ -11342,7 +12064,7 @@ bool RealtekRTL8822C::sendAddBaRequest() {
     frame[31] = (UInt8)startSeq;
     frame[32] = (UInt8)(startSeq >> 8);
 
-    bool queued = transmitWifiFrame(frame, sizeof(frame), 18);
+    bool queued = (submitManagementFrame(frame, sizeof(frame)) == MgmtSubmitResult::Success);
     baAttempts++;
     clock_get_uptime(&baStateStartTime);
     if (!queued) {
@@ -11387,7 +12109,7 @@ bool RealtekRTL8822C::sendAddBaResponse(UInt8 token, UInt8 tid, UInt16 status,
     frame[30] = (UInt8)(param >> 8);
     frame[31] = (UInt8)timeoutTu;
     frame[32] = (UInt8)(timeoutTu >> 8);
-    bool queued = transmitWifiFrame(frame, sizeof(frame), 18);
+    bool queued = (submitManagementFrame(frame, sizeof(frame)) == MgmtSubmitResult::Success);
     traceEvent(queued ? (status == 0 ?
                         (retry ? "ba:rx-retry-acked" : "ba:rx-operational") :
                         "ba:rx-addba-refused") : "ba:rx-response-failed");
@@ -11411,7 +12133,7 @@ bool RealtekRTL8822C::sendDelBa() {
     frame[27] = (UInt8)(param >> 8);
     frame[28] = 37; // requested from peer; session is being torn down
     frame[29] = 0;
-    bool queued = transmitWifiFrame(frame, sizeof(frame), 18);
+    bool queued = (submitManagementFrame(frame, sizeof(frame)) == MgmtSubmitResult::Success);
     if (queued) waitForMgmtQueueEmpty(100000);
     baEstablished = false;
     traceEvent(queued ? "ba:delba-queued" : "ba:delba-failed");
@@ -11455,23 +12177,20 @@ bool RealtekRTL8822C::writeLteCoexReg(UInt16 offset, UInt32 mask, UInt32 value) 
 }
 
 void RealtekRTL8822C::initCoexWifiOnly() {
-    RTW_DEBUG_LOG("RealtekRTL8822C: Configuring Coexistence for WLAN-only mode...\n");
-    // Match RTL8822C PTA hardware init before forcing WLAN-only grants.
+    RTW_DEBUG_LOG("RealtekRTL8822C: Configuring coexistence baseline...\n");
+    // rtw8822c_coex_cfg_init() alone does not select the runtime grants.
+    // Keep the v0.0.5 WLAN-only policy until the full BT/TDMA/antenna state
+    // machine is present; the rejected PTA-only build left GNT_WL SW_LOW.
     write8(0x04C6, (UInt8)((read8(0x04C6) & ~0x30U) | 0x10U));
     write16(0x0762, read16(0x0762) | 0x1000U);
-
-    // 1. Force WLAN owner: REG_SYS_SDIO_CTRL + 3 (0x73) set BIT(26) >> 24 = 0x04
-    write8(0x0073, read8(0x0073) | 0x04);
-
-    // 2. Set GNT_BT to SW_LOW (0x1) and GNT_WL to SW_HIGH (0x3) in indirect reg 0x38
-    writeLteCoexReg(0x38, 0x3000, 0x3); // GNT_WL_hi
-    writeLteCoexReg(0x38, 0x0300, 0x3); // GNT_WL_lo
-    writeLteCoexReg(0x38, 0xc000, 0x1); // GNT_BT_hi
-    writeLteCoexReg(0x38, 0x0c00, 0x1); // GNT_BT_lo
-
-    // 3. Write score board: Active and Onoff true, and enable interrupt (0x8003 to 0xAA)
+    // WLAN owner and fixed grants from the last working release:
+    // GNT_WL high/low = SW high, GNT_BT high/low = SW low.
+    write8(0x0073, read8(0x0073) | 0x04U);
+    writeLteCoexReg(0x38, 0x3000, 0x3);
+    writeLteCoexReg(0x38, 0x0300, 0x3);
+    writeLteCoexReg(0x38, 0xc000, 0x1);
+    writeLteCoexReg(0x38, 0x0c00, 0x1);
     write16(0x00AA, 0x8003);
-
-    RTW_DEBUG_LOG("RealtekRTL8822C: Coex WLAN-only config done. 0x73=0x%02X 0xAA=0x%04X Ind38=0x%08X\n",
-          read8(0x0073), read16(0x00AA), (unsigned int)readLteCoexReg(0x38));
+    RTW_DEBUG_LOG("RealtekRTL8822C: Coexistence baseline done. 0xAA=0x%04X Ind38=0x%08X\n",
+          read16(0x00AA), (unsigned int)readLteCoexReg(0x38));
 }

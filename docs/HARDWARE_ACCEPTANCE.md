@@ -1,10 +1,18 @@
-# v0.0.5 Hardware Acceptance
+# v0.0.6 Hardware Acceptance
+
+The v0.0.6 gate covers the refactored scan controller, firmware scan
+notifications, MGMTQ serialization, coexistence baseline, regulatory-policy
+handoff, and mixed WPA/WPA2 capability handling across 2.4 GHz HT20 and 5 GHz
+VHT80 operation.
+
+See [BLUETOOTH_COEXISTENCE_AUDIT.md](BLUETOOTH_COEXISTENCE_AUDIT.md) for the
+static scope and limitations of the Bluetooth coexistence review.
 
 The reference RTL8822CE cut D system completed the v0.0.5 functional run under
 macOS 14 Sonoma and macOS 15 with both Debug and Release profiles. Validation
 includes the menu application, non-root controls, traffic, structured scanning,
 hidden-network discovery, reconnect, interface lifecycle, and sleep/wake. This
-document is the repeatable qualification procedure for v0.0.5.
+document extends that qualification procedure for v0.0.6.
 
 Run this procedure on the exact Debug and Release artifacts intended for the
 release. Record artifact hashes, macOS version, OpenCore version, PCI ID, chip
@@ -120,7 +128,7 @@ Test a router and an Android hotspot using `RealtekRTL8822CMenu.app`:
     failure, including a queued connection.
 
 Repeat the connection through `rtl8822cctl connect` as a CLI fallback. Neither
-the application nor v0.0.5 CLI commands should require `sudo`.
+the application nor CLI commands should require `sudo`.
 
 Reject stale credentials, stale CAM entries, replay failures, permanent queue
 stalls, TXDMA faults, or an inability to reconnect.

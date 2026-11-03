@@ -1,6 +1,6 @@
 # Contributing
 
-Changes must preserve the confirmed RTL8822C hardware order and cite either a
+Changes must preserve the confirmed RTL8822CE hardware order and cite either a
 runtime report, a reproducible test, or the pinned Linux rtw88 reference.
 
 Before submitting a change:

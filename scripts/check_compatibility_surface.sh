@@ -85,7 +85,10 @@ if grep -Eq 'start:(bkq|viq|voq)-|[bBvV][kio][qQ](Desc|PayloadDmaCmd)' \
     echo "unused BKQ/VIQ/VOQ DMA pools must remain removed" >&2
     exit 1
 fi
-grep -q 'qsel != 18' src/RealtekRTL8822C.cpp
+# Raw management submission has no queue selector; its production encoder
+# always selects MGMTQ. BEQ has a separate, accounted data submission path.
+grep -q 'submitManagementFrame(const UInt8\* frame, UInt32 len)' src/RealtekRTL8822C.cpp
+grep -q '(18U << 8)' src/RTL8822CMgmtQueue.cpp
 grep -q '#if RTW_DEBUG' src/RealtekRTL8822C.cpp
 grep -q 'if (includeDebug && controllerService)' app/bridge/RTL8822CClient.c
 grep -q 'RTWMergeMissingProperty, properties' app/bridge/RTL8822CClient.c

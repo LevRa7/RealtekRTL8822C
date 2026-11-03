@@ -13,11 +13,17 @@ extern "C" {
 
 int32_t RTWClientSendCommand(uint32_t command, const char* ssid,
                              const char* password, uint32_t enabled);
+int32_t RTWClientSendSystemRegion(const char* alpha2);
+int32_t RTWClientSyncSystemRegion(void);
 int32_t RTWClientCopyProperty(const char* key, char* output,
                               size_t outputCapacity);
 int32_t RTWClientCopyReport(char* output, size_t outputCapacity,
                             uint32_t includeDebug);
 int32_t RTWClientCopyScanSnapshotJSON(char* output, size_t outputCapacity);
+struct RTL8822CUserClientScanSnapshot;
+int32_t RTWClientFormatScanSnapshotJSON(
+    const struct RTL8822CUserClientScanSnapshot* snapshot,
+    char* output, size_t outputCapacity);
 uint32_t RTWClientGetAvailability(void);
 
 #ifdef __cplusplus

@@ -13,6 +13,9 @@ private func RTWClientSendCommand(_ command: UInt32,
                                   _ password: UnsafePointer<CChar>?,
                                   _ enabled: UInt32) -> Int32
 
+@_silgen_name("RTWClientSendSystemRegion")
+private func RTWClientSendSystemRegion(_ alpha2: UnsafePointer<CChar>) -> Int32
+
 @_silgen_name("RTWClientCopyProperty")
 private func RTWClientCopyProperty(_ key: UnsafePointer<CChar>,
                                    _ output: UnsafeMutablePointer<CChar>,
@@ -42,9 +45,11 @@ private enum DriverCommand: UInt32 {
 
 private let ioSuccess: Int32 = 0
 private let ioError = Int32(bitPattern: 0xe00002bc)
+private let ioBusy = Int32(bitPattern: 0xe00002d5)
 private let ioTimeout = Int32(bitPattern: 0xe00002d6)
 private let ioAborted = Int32(bitPattern: 0xe00002eb)
 private let ioNotReady = Int32(bitPattern: 0xe00002d8)
+private let ioUnsupported = Int32(bitPattern: 0xe00002c7)
 private let projectReleasesURL = URL(string: "https://github.com/flany-dev/RealtekRTL8822C/releases")!
 
 private enum DriverAvailability: UInt32 {
@@ -157,72 +162,6 @@ private enum KeychainStore {
     }
 }
 
-private struct ScanSnapshot: Decodable {
-    let version: UInt32
-    let generation: UInt32
-    let entries: [ScanSnapshotEntry]
-}
-
-private struct ScanSnapshotEntry: Decodable {
-    let bssid: String
-    let ssidHex: String
-    let hidden: Bool
-    let security: UInt8
-    let channel: Int
-    let centerChannel: Int
-    let bandwidth: Int
-    let rssi: Int
-    let flags: UInt8
-    let ageMs: UInt32
-
-    var ssid: String {
-        var bytes: [UInt8] = []
-        var index = ssidHex.startIndex
-        while index < ssidHex.endIndex {
-            let next = ssidHex.index(index, offsetBy: 2,
-                                     limitedBy: ssidHex.endIndex) ??
-                       ssidHex.endIndex
-            guard next > index,
-                  let byte = UInt8(ssidHex[index..<next], radix: 16) else {
-                return ""
-            }
-            bytes.append(byte)
-            index = next
-        }
-        return String(decoding: bytes, as: UTF8.self)
-    }
-}
-
-private struct WirelessNetwork: Equatable {
-    let ssid: String
-    let securityName: String
-    let channel: Int
-    let centerChannel: Int
-    let bandwidth: Int
-    let rssi: Int
-    let bssid: String
-    let hidden: Bool
-    let ageMs: UInt32
-    let flags: UInt8
-
-    var isSecure: Bool { securityName != "Open" }
-    var requiresDfs: Bool {
-        (flags & (1 << 7)) != 0 || (channel >= 52 && channel <= 144)
-    }
-    var isConnectable: Bool {
-        if channel == 0 { return true }
-        if (flags & (1 << 6)) != 0 { return true }
-        // Compatibility with an already-running pre-capability v0.0.3 kext.
-        return (channel >= 1 && channel <= 11) ||
-            [36, 40, 44, 48, 149, 153, 157, 161, 165].contains(channel)
-    }
-    var displayName: String {
-        if !hidden { return ssid }
-        let suffix = bssid.split(separator: ":").suffix(2).joined(separator: ":")
-        return suffix.isEmpty ? "Hidden Network" : "Hidden Network (\(suffix))"
-    }
-}
-
 private final class NetworkBox: NSObject {
     let network: WirelessNetwork
     init(_ network: WirelessNetwork) { self.network = network }
@@ -263,33 +202,6 @@ private enum WiFiStatusGlyph {
         if rssi >= -67 { return 3 }
         if rssi >= -80 { return 2 }
         return 1
-    }
-}
-
-private func buildWirelessNetworks(from snapshot: ScanSnapshot) -> [WirelessNetwork] {
-    return snapshot.entries.map { entry in
-        let securityName: String
-        switch entry.security {
-            case 2: securityName = "WPA2"
-            case 1: securityName = "WPA"
-            default: securityName = "Open"
-        }
-        return WirelessNetwork(
-            ssid: entry.ssid,
-            securityName: securityName,
-            channel: entry.channel,
-            centerChannel: entry.centerChannel,
-            bandwidth: entry.bandwidth,
-            rssi: entry.rssi,
-            bssid: entry.bssid,
-            hidden: entry.hidden,
-            ageMs: entry.ageMs,
-            flags: entry.flags)
-    }.sorted {
-        if $0.rssi != $1.rssi { return $0.rssi > $1.rssi }
-        let nameOrder = $0.displayName.localizedCaseInsensitiveCompare($1.displayName)
-        if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
-        return $0.bssid < $1.bssid
     }
 }
 
@@ -401,6 +313,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var scanMenuItem: NSMenuItem?
     private var networkMenuItems: [NSMenuItem] = []
     private var driverAvailability: DriverAvailability = .unsupportedHardware
+    private var lastSentSystemRegion: String?
     private var debugDriver = false
     private var failedDebugDriver = false
     private var linkStateInitialized = false
@@ -471,6 +384,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func refreshStatus() {
         driverAvailability = DriverAvailability(rawValue: RTWClientGetAvailability()) ??
             .unsupportedHardware
+        if driverAvailability == .ready {
+            let candidate = Locale.autoupdatingCurrent.regionCode?.uppercased() ?? "00"
+            let bytes = Array(candidate.utf8)
+            let region = bytes.count == 2 &&
+                bytes.allSatisfy { $0 >= 65 && $0 <= 90 } ? candidate : "00"
+            if region != lastSentSystemRegion {
+                let result = region.withCString { RTWClientSendSystemRegion($0) }
+                if result == ioSuccess || result == ioUnsupported {
+                    lastSentSystemRegion = region
+                }
+            }
+        } else {
+            lastSentSystemRegion = nil
+        }
         let buildConfiguration: String?
         if driverAvailability == .ready {
             buildConfiguration = client.property("BuildConfiguration") ??
@@ -672,9 +599,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             } else {
                 for network in networks {
                     let band = network.channel > 14 ? "5 GHz" : "2.4 GHz"
-                    let security = network.isSecure ? "" : "Open, "
+                    let security = network.hasUnsupportedSecurity ? "Unsupported security, " :
+                        (network.isSecure ? "" : "Open, ")
                     let availability = network.requiresDfs ? ", DFS unavailable" :
-                        (!network.isConnectable ? ", receive only" : "")
+                        (!network.isChannelAvailable ? ", receive only" : "")
                     let suffix = "  —  \(security)\(band), ch \(network.channel)\(availability), \(network.rssi) dBm"
                     let title = network.displayName + suffix
                     let item = NSMenuItem(title: title,
@@ -709,10 +637,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     }
                     if network.hidden {
                         item.toolTip = "Use Join Other Network… and enter this network's SSID."
+                    } else if network.hasUnsupportedSecurity {
+                        item.toolTip = "This network does not offer supported WPA2-Personal/CCMP security."
                     } else if network.requiresDfs {
                         item.toolTip = "This network is visible, but DFS connection requires CAC and radar handling that is not implemented yet."
-                    } else if !network.isConnectable {
+                    } else if !network.isChannelAvailable {
                         item.toolTip = "This channel is receive-only under the current regulatory policy."
+                    } else if !network.isConnectable {
+                        item.toolTip = "The driver cannot connect to this network."
                     }
                     networkMenuItems.append(item)
                     menu.addItem(item)
@@ -871,7 +803,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                                       securityName: password.isEmpty ? "Open" : "WPA2",
                                       channel: 0, centerChannel: 0, bandwidth: 20,
                                       rssi: -127, bssid: "", hidden: true,
-                                      ageMs: 0, flags: 0)
+                                      ageMs: 0, flags: 0, snapshotVersion: 0)
         var needsSave = false
         if !password.isEmpty {
             sessionCredentials[ssid] = (password, true)
@@ -1032,11 +964,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             var result = client.send(.connect, ssid: network.ssid,
                                      password: password)
             if result == ioNotReady {
-                result = client.send(.directedScan, ssid: network.ssid)
-                guard result == ioSuccess else { return result }
-                var observedActiveScan = false
+                let directedResult = client.send(.directedScan,
+                                                 ssid: network.ssid)
+                guard directedResult == ioSuccess || directedResult == ioBusy else {
+                    return directedResult
+                }
+                var observedActiveScan = directedResult == ioBusy
                 var scanCompleted = false
-                for _ in 0..<100 {
+                for _ in 0..<160 {
                     let state = client.property("ScanState") ?? ""
                     if state.contains("active=1") {
                         observedActiveScan = true
@@ -1058,17 +993,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             guard result == ioSuccess else { return result }
             let attemptID = client.property("ConnectionAttemptID")
             for _ in 0..<120 {
+                let state = client.property("WiFiStatus") ?? ""
+                let activeSsid = client.property("ConnectedSSID") ?? ""
+                if state == "Connected" && activeSsid == network.ssid {
+                    return ioSuccess
+                }
                 let currentAttemptID = client.property("ConnectionAttemptID")
                 if attemptID != nil && currentAttemptID == attemptID {
                     let structuredResult = client.property("ConnectionResult") ?? ""
                     if structuredResult == "success" { return ioSuccess }
                     if structuredResult == "cancelled" { return ioAborted }
                     if structuredResult == "failure" { return ioError }
-                }
-                let state = client.property("WiFiStatus") ?? ""
-                let activeSsid = client.property("ConnectedSSID") ?? ""
-                if state == "Connected" && activeSsid == network.ssid {
-                    return ioSuccess
+                    if structuredResult == "pending" {
+                        Thread.sleep(forTimeInterval: 0.25)
+                        continue
+                    }
                 }
                 if state == "Cancelled" { return ioAborted }
                 if state == "Failed" || state.contains("Password") ||
@@ -1143,11 +1082,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                                               fallback: String) -> String {
         switch code {
         case "invalid-credentials": return "The WPA2 password was rejected."
+        case "not-found": return "The network was not found."
+        case "start-failed": return "The queued connection could not start after scanning."
         case "auth-timeout": return "The access point did not answer authentication."
         case "assoc-timeout": return "The access point did not complete association."
         case "wpa-timeout": return "The WPA2 handshake timed out."
         case "unsupported-security": return "This network uses an unsupported security mode."
-        case "channel-blocked": return "Transmission on this channel is not authorized by the current regulatory policy."
+        case "channel-blocked", "channel-unavailable": return "Transmission on this channel is not authorized by the current regulatory policy."
         case "dfs-unavailable": return "This DFS channel requires CAC and radar handling that is not implemented yet."
         case "channel-program-failed": return "The wireless channel could not be configured."
         case "tx-power-invalid": return "The validated transmit-power profile is unavailable."

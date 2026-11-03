@@ -8,7 +8,28 @@
 
 #define RTL8822C_USER_CLIENT_TYPE 0U
 #define RTL8822C_USER_CLIENT_PROTOCOL_VERSION 2U
+#define RTL8822C_SCAN_SNAPSHOT_VERSION 3U
 #define RTL8822C_SCAN_SNAPSHOT_MAX_ENTRIES 32U
+#define RTL8822C_REGION_HANDOFF_VERSION 1U
+
+enum RTL8822CScanSecurityMode {
+    kRTL8822CScanSecurityOpen = 0,
+    kRTL8822CScanSecurityWpa = 1,
+    kRTL8822CScanSecurityWpa2 = 2,
+    kRTL8822CScanSecurityUnsupported = 3
+};
+
+static inline uint8_t RTL8822CScanSecurityForSnapshot(
+    uint8_t mode, uint8_t secure, uint8_t hasRsn, uint32_t version) {
+    if ((mode == kRTL8822CScanSecurityOpen && secure) ||
+        mode > kRTL8822CScanSecurityUnsupported)
+        mode = kRTL8822CScanSecurityUnsupported;
+    // Protocol-v2 apps treat every value other than 1/2 as Open.
+    if (version == RTL8822C_USER_CLIENT_PROTOCOL_VERSION &&
+        mode == kRTL8822CScanSecurityUnsupported)
+        return hasRsn ? kRTL8822CScanSecurityWpa2 : kRTL8822CScanSecurityWpa;
+    return mode;
+}
 
 enum RTL8822CScanEntryFlags {
     kRTL8822CScanEntryHidden = 1U << 0,
@@ -34,7 +55,9 @@ enum RTL8822CUserCommand {
 enum RTL8822CUserClientSelector {
     kRTL8822CUserClientSelectorCommand = 0,
     kRTL8822CUserClientSelectorScanSnapshot = 1,
-    kRTL8822CUserClientSelectorCount = 2
+    kRTL8822CUserClientSelectorScanSnapshotV3 = 2,
+    kRTL8822CUserClientSelectorSetSystemRegion = 3,
+    kRTL8822CUserClientSelectorCount = 4
 };
 
 struct RTL8822CUserClientCommand {
@@ -45,6 +68,24 @@ struct RTL8822CUserClientCommand {
     char ssid[33];
     char password[65];
 };
+
+struct RTL8822CUserClientRegion {
+    uint32_t version;
+    uint32_t reserved;
+    char alpha2[3];
+    uint8_t padding;
+};
+
+static inline uint8_t RTL8822CUserClientRegionIsValid(
+    const struct RTL8822CUserClientRegion* region) {
+    if (!region || region->version != RTL8822C_REGION_HANDOFF_VERSION ||
+        region->reserved != 0 || region->padding != 0 ||
+        region->alpha2[2] != '\0')
+        return 0;
+    if (region->alpha2[0] == '0' && region->alpha2[1] == '0') return 1;
+    return region->alpha2[0] >= 'A' && region->alpha2[0] <= 'Z' &&
+           region->alpha2[1] >= 'A' && region->alpha2[1] <= 'Z' ? 1 : 0;
+}
 
 struct RTL8822CUserClientScanEntry {
     uint8_t bssid[6];

@@ -90,15 +90,111 @@ diagnostic overhead:
 - runtime-confirm both Debug and Release on the reference RTL8822CE cut D
   hardware under macOS 14 Sonoma and macOS 15.
 
+## v0.0.6 - scan compatibility and transport preparation
+
+Version 0.0.6 corrects scan, connection, and protocol behavior while creating
+modular boundaries for later driver development. Releases through v0.0.9 keep
+the `IOEthernetController` frontend; Skywalk is a separate future build variant.
+
+- extract the asynchronous scan state machine from the monolithic controller;
+- align scan transitions with Linux for firmware notification, DIG, channel,
+  receive filtering, datapath pause/resume, and lifecycle cleanup;
+- isolate MGMTQ ownership, pointer normalization, backpressure, retry, and
+  lifecycle recovery behind transport-neutral interfaces;
+- define and document reusable hardware, protocol, and transport boundaries
+  while retaining the working `IOEthernetController` implementation;
+- prepare DFS infrastructure: a bounded regulatory-policy core, a handoff for
+  the region selected in macOS Language & Region, and explicit channel and
+  transmit-power policy interfaces;
+- keep DFS channels receive-only throughout v0.0.6; this milestone does not
+  enable DFS transmission;
+- audit Bluetooth coexistence, band-switch, power-save, PCI, interrupt, and
+  firmware interactions while retaining the proven WLAN grant baseline; dynamic
+  Bluetooth arbitration and a Bluetooth data path remain out of scope;
+- parse mixed WPA/WPA2 capability sets without selecting an unsafe suite, and
+  preserve old scan-snapshot compatibility while reporting unsupported security
+  explicitly to newer clients;
+- update the CLI, menu application, architecture documentation, and hardware
+  acceptance procedures;
+- close the code, build, and hardware acceptance gates for the scan, lifecycle,
+  security-reporting, Bluetooth-interaction, and Ethernet changes.
+
+The supported security mode remains WPA2-Personal with RSN-CCMP pairwise and
+group ciphers. WPA1/TKIP, WPA2-Enterprise, and WPA3 remain unsupported. The
+system region is a user-selected policy input and does not verify the computer's
+physical jurisdiction.
+
+## v0.0.7 - DFS support for station mode
+
+Version 0.0.7 adds complete DFS operation for the driver's STA/client role.
+It remains an `IOEthernetController` build and uses the region selected in macOS
+Language & Region as its regulatory-policy input.
+
+- implement country-specific channel, transmit, and power-limit policy with
+  fail-closed behavior for an unavailable or unsupported region;
+- enable DFS-channel association and transmission only when the regional policy,
+  board calibration, channel width, and rate-specific power profile all validate;
+- keep DFS scanning passive and apply the same policy to discovery, connection,
+  channel changes, and ongoing transmit;
+- follow the access point's Channel Switch Announcement and stop transmitting
+  or disconnect when a destination channel cannot be used safely;
+- validate DFS-channel operation, channel-switch behavior, and non-DFS
+  regression on hardware.
+
+In STA/client mode, the access point is responsible for CAC and radar detection
+before and during its DFS operation. The client does not implement AP-mode CAC,
+radar sensing, or channel evacuation; it must honor the AP's channel-switch
+announcement and cease operation when policy or channel state is invalid. The
+macOS region is a user-selected policy input, not a radio-verified location.
+The README must state that users are responsible for selecting a region that
+matches their actual location. AP-mode DFS is not included.
+
+## v0.0.8 - expanded Wi-Fi security
+
+Version 0.0.8 extends authentication beyond WPA2-Personal/CCMP:
+
+- implement WPA1-Personal with only cipher suites that pass hardware and
+  security validation; include TKIP only if the RTL8822C path supports it safely;
+- implement WPA2-Enterprise/802.1X authentication and credential handling;
+- implement WPA3-Personal/SAE with required Protected Management Frames;
+- handle mixed transition advertisements without silently downgrading security;
+- add protocol fixtures, negative tests, and hardware acceptance for each
+  supported authentication and cipher combination.
+
+Unsupported or unvalidated cipher suites remain explicitly unavailable; WEP and
+security downgrade behavior are not part of this milestone.
+
+## v0.0.9 - maintenance and driver-specific improvements
+
+Version 0.0.9 is reserved for:
+
+- fixing defects found in v0.0.6-v0.0.8 and closing resulting compatibility or
+  stability gaps;
+- adding focused, evidence-driven functionality specific to this driver and
+  supported RTL8822C hardware;
+- regression validation of the `IOEthernetController` build before the
+  Skywalk milestone.
+
+The exact additions are selected from verified issues and hardware needs as the
+preceding milestones are exercised. This release does not replace or retire the
+`IOEthernetController` frontend.
+
+## v0.1.0 - first Skywalk build for macOS 15
+
+Version 0.1.0 is the first version with a Skywalk frontend, specifically for
+macOS 15. It adds Skywalk as a separate build/runtime path using the reusable
+protocol and hardware boundaries established in earlier work, while retaining
+the `IOEthernetController` build. Skywalk support for macOS versions earlier
+than 15 is outside this milestone. Both frontends require their own build and
+hardware acceptance; no code is copied from the desktop `LabRTLSkywalk` project
+without review and deliberate integration.
+
 ## Later work
 
-- Implement DFS regulatory-domain selection, CAC, radar detection, evacuation,
-  and guarded transmit support as a separate evidence-gated milestone.
-- Expand the AP, macOS, bandwidth, interrupt, and sleep/wake validation matrix.
-- Add WPA3/SAE, Enterprise authentication, and PMF in separate milestones.
 - Continue replacing register literals with named definitions tied to the
   pinned Linux rtw88 reference.
-- Evaluate native Apple wireless integration as a separate project phase.
+- Expand supported macOS, board, bandwidth, interrupt, and lifecycle coverage
+  based on runtime evidence.
 
 ## Release rule
 

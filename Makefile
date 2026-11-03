@@ -37,8 +37,13 @@ APP_CONTENTS := $(APP_DIR)/Contents
 APP_BIN_DIR := $(APP_CONTENTS)/MacOS
 APP_RESOURCES_DIR := $(APP_CONTENTS)/Resources
 APP_BINARY := $(APP_BIN_DIR)/$(APP_NAME)
-APP_ICON := app/Assets/AppIcon.icns
+APP_ICONSET_SOURCE := app/Assets/AppIcon.appiconset
+APP_ICON_PNGS := $(addprefix $(APP_ICONSET_SOURCE)/,mac16.png mac32.png mac64.png \
+	mac128.png mac256.png mac512.png mac1024.png)
+APP_ICONSET := $(APP_BUILD_ROOT)/obj/AppIcon.iconset
+APP_ICON := $(APP_BUILD_ROOT)/obj/AppIcon.icns
 APP_BRIDGE_OBJECT := $(APP_BUILD_ROOT)/obj/RTL8822CClient.o
+APP_SOURCES := app/RealtekRTL8822CMenu.swift app/WirelessNetwork.swift
 FIRMWARE := firmware/rtw8822c_fw.bin
 FIRMWARE_HEADER := $(GENERATED_DIR)/rtw8822c_fw.h
 FIRMWARE_SHA256 := 3deecb31210986d98cdbfb000391e08d602a6eee4ffc883969faa2b907ab03ba
@@ -79,7 +84,9 @@ LDFLAGS := -target $(ARCH)-apple-macos$(DRIVER_MACOS_MIN) -Xlinker -kext -nostdl
 	-L$(MAC_KERNEL_SDK)/Library/universal -lkmodc++ -lkmod -lcc_kext \
 	-isysroot $(SDK_PATH)
 
-DRIVER_OBJECTS := $(OBJ_DIR)/RealtekRTL8822C.o $(OBJ_DIR)/RtwWpaCrypto.o \
+CORE_OBJECTS := $(OBJ_DIR)/RTL8822CScanController.o $(OBJ_DIR)/RTL8822CMgmtQueue.o \
+	$(OBJ_DIR)/RtwWpaCrypto.o $(OBJ_DIR)/RtwRegulatoryPolicy.o
+DRIVER_OBJECTS := $(OBJ_DIR)/RealtekRTL8822C.o $(CORE_OBJECTS) \
 	$(OBJ_DIR)/RealtekRTL8822C_info.o
 DEPENDENCIES := $(DRIVER_OBJECTS:.o=.d)
 
@@ -111,11 +118,23 @@ $(FIRMWARE_HEADER): $(FIRMWARE) scripts/embed_firmware.py
 	@mkdir -p $(GENERATED_DIR)
 	$(PYTHON) scripts/embed_firmware.py $(FIRMWARE) $@ --sha256 $(FIRMWARE_SHA256)
 
-$(OBJ_DIR)/RealtekRTL8822C.o: src/RealtekRTL8822C.cpp $(FIRMWARE_HEADER) VERSION Makefile
+$(OBJ_DIR)/RealtekRTL8822C.o: src/RealtekRTL8822C.cpp include/RtwWpaCapabilities.hpp include/RtwFirmwareProtocol.hpp include/RtwRegulatoryPolicy.hpp include/RTL8822CScanController.hpp include/RTL8822CUserClientShared.h $(FIRMWARE_HEADER) VERSION Makefile
+	@mkdir -p $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/RTL8822CScanController.o: src/RTL8822CScanController.cpp include/RTL8822CScanController.hpp Makefile
+	@mkdir -p $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/RTL8822CMgmtQueue.o: src/RTL8822CMgmtQueue.cpp include/RTL8822CMgmtQueue.hpp Makefile
 	@mkdir -p $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/RtwWpaCrypto.o: src/RtwWpaCrypto.cpp include/RtwWpaCrypto.hpp VERSION Makefile
+	@mkdir -p $(OBJ_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/RtwRegulatoryPolicy.o: src/RtwRegulatoryPolicy.cpp include/RtwRegulatoryPolicy.hpp Makefile
 	@mkdir -p $(OBJ_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -156,13 +175,28 @@ $(APP_BRIDGE_OBJECT): app/bridge/RTL8822CClient.c \
 		-isysroot $(SDK_PATH) -Iinclude -Iapp/bridge \
 		-Wall -Wextra -Wpedantic -Werror -c $< -o $@
 
-$(APP_BINARY): app/RealtekRTL8822CMenu.swift app/Info.plist $(APP_ICON) \
+$(APP_ICON): $(APP_ICON_PNGS) Makefile
+	@rm -rf $(APP_ICONSET)
+	@mkdir -p $(APP_ICONSET)
+	cp $(APP_ICONSET_SOURCE)/mac16.png $(APP_ICONSET)/icon_16x16.png
+	cp $(APP_ICONSET_SOURCE)/mac32.png $(APP_ICONSET)/icon_16x16@2x.png
+	cp $(APP_ICONSET_SOURCE)/mac32.png $(APP_ICONSET)/icon_32x32.png
+	cp $(APP_ICONSET_SOURCE)/mac64.png $(APP_ICONSET)/icon_32x32@2x.png
+	cp $(APP_ICONSET_SOURCE)/mac128.png $(APP_ICONSET)/icon_128x128.png
+	cp $(APP_ICONSET_SOURCE)/mac256.png $(APP_ICONSET)/icon_128x128@2x.png
+	cp $(APP_ICONSET_SOURCE)/mac256.png $(APP_ICONSET)/icon_256x256.png
+	cp $(APP_ICONSET_SOURCE)/mac512.png $(APP_ICONSET)/icon_256x256@2x.png
+	cp $(APP_ICONSET_SOURCE)/mac512.png $(APP_ICONSET)/icon_512x512.png
+	cp $(APP_ICONSET_SOURCE)/mac1024.png $(APP_ICONSET)/icon_512x512@2x.png
+	iconutil --convert icns --output $@ $(APP_ICONSET)
+
+$(APP_BINARY): $(APP_SOURCES) app/Info.plist $(APP_ICON) \
 		$(APP_BRIDGE_OBJECT) VERSION Makefile
 	@mkdir -p $(APP_BIN_DIR) $(APP_RESOURCES_DIR)
 	sed 's/@VERSION@/$(VERSION)/g' app/Info.plist > $(APP_CONTENTS)/Info.plist
 	cp $(APP_ICON) $(APP_RESOURCES_DIR)/AppIcon.icns
 	xcrun swiftc -parse-as-library -target $(ARCH)-apple-macos$(USERSPACE_MACOS_MIN) -sdk $(SDK_PATH) \
-		$(APP_PROFILE_FLAGS) $< $(APP_BRIDGE_OBJECT) \
+		$(APP_PROFILE_FLAGS) $(APP_SOURCES) $(APP_BRIDGE_OBJECT) \
 		-framework AppKit -framework Foundation -framework Security \
 		-framework ServiceManagement \
 		-framework UserNotifications \
@@ -221,6 +255,8 @@ test: debug release privacy-check format-check dma-cache-policy-check compatibil
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
 		tests/wmm_edca_model.cpp -o build/Tests/wmm_edca_model
 	build/Tests/wmm_edca_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude src/RtwRegulatoryPolicy.cpp tests/regulatory_policy_model.cpp -o build/Tests/regulatory_policy_model
+	build/Tests/regulatory_policy_model
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
 		tests/connected_scan_model.cpp -o build/Tests/connected_scan_model
 	build/Tests/connected_scan_model
@@ -239,18 +275,38 @@ test: debug release privacy-check format-check dma-cache-policy-check compatibil
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
 		tests/rx_delivery_model.cpp -o build/Tests/rx_delivery_model
 	build/Tests/rx_delivery_model
-	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude \
 		tests/protocol_validation_model.cpp -o build/Tests/protocol_validation_model
 	build/Tests/protocol_validation_model
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude \
 		tests/user_client_model.cpp -o build/Tests/user_client_model
 	build/Tests/user_client_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude -Iapp/bridge \
+		tests/scan_snapshot_fixture.cpp $(APP_BRIDGE_OBJECT) \
+		-framework CoreFoundation -framework IOKit -o build/Tests/scan_snapshot_fixture
+	xcrun swiftc -parse-as-library app/WirelessNetwork.swift tests/menu_scan_model.swift \
+		-o build/Tests/menu_scan_model
+	build/Tests/menu_scan_model build/Tests/scan_snapshot_fixture
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
 		tests/scan_bss_model.cpp -o build/Tests/scan_bss_model
 	build/Tests/scan_bss_model
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
 		tests/probe_request_model.cpp -o build/Tests/probe_request_model
 	build/Tests/probe_request_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude \
+		src/RTL8822CScanController.cpp tests/scan_controller_model.cpp \
+		-o build/Tests/scan_controller_model
+	build/Tests/scan_controller_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
+		tests/scan_cleanup_model.cpp -o build/Tests/scan_cleanup_model
+	build/Tests/scan_cleanup_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude \
+		tests/firmware_protocol_model.cpp -o build/Tests/firmware_protocol_model
+	build/Tests/firmware_protocol_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude \
+		src/RTL8822CMgmtQueue.cpp tests/mgmt_queue_model.cpp \
+		-o build/Tests/mgmt_queue_model
+	build/Tests/mgmt_queue_model
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -DRTW_WPA_USERSPACE \
 		-Iinclude src/RtwWpaCrypto.cpp tests/wpa_crypto_test.cpp \
 		-o build/Tests/wpa_crypto
@@ -265,9 +321,38 @@ test: debug release privacy-check format-check dma-cache-policy-check compatibil
 host-sanitizers:
 	@mkdir -p build/Sanitizers
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
+		-fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude \
+		src/RTL8822CScanController.cpp tests/scan_controller_model.cpp \
+		-o build/Sanitizers/scan_controller_model
+	ASAN_OPTIONS=detect_leaks=0 build/Sanitizers/scan_controller_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/scan_cleanup_model.cpp -o build/Sanitizers/scan_cleanup_model
+	ASAN_OPTIONS=detect_leaks=0 build/Sanitizers/scan_cleanup_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsanitize=address,undefined -fno-omit-frame-pointer src/RtwRegulatoryPolicy.cpp tests/regulatory_policy_model.cpp -o build/Sanitizers/regulatory_policy_model
+	ASAN_OPTIONS=detect_leaks=0 build/Sanitizers/regulatory_policy_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		src/RTL8822CMgmtQueue.cpp tests/mgmt_queue_model.cpp \
+		-o build/Sanitizers/mgmt_queue_model
+	ASAN_OPTIONS=detect_leaks=0 build/Sanitizers/mgmt_queue_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/firmware_protocol_model.cpp -o build/Sanitizers/firmware_protocol_model
+	ASAN_OPTIONS=detect_leaks=0 build/Sanitizers/firmware_protocol_model
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Iinclude \
 		tests/protocol_validation_model.cpp -o build/Sanitizers/protocol_validation_model
 	ASAN_OPTIONS=detect_leaks=0 build/Sanitizers/protocol_validation_model
+	$(CC) -Wall -Wextra -Wpedantic -Werror -Iinclude -Iapp/bridge \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-c app/bridge/RTL8822CClient.c -o build/Sanitizers/RTL8822CClient.o
+	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror -Iinclude -Iapp/bridge \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/scan_snapshot_fixture.cpp build/Sanitizers/RTL8822CClient.o \
+		-framework CoreFoundation -framework IOKit -o build/Sanitizers/scan_snapshot_fixture
+	ASAN_OPTIONS=detect_leaks=0 build/Sanitizers/scan_snapshot_fixture >/dev/null
 	$(CXX) -std=c++14 -Wall -Wextra -Wpedantic -Werror \
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/start_compatibility_model.cpp -o build/Sanitizers/start_compatibility_model
@@ -341,6 +426,8 @@ package-internal: check symbols
 		build/package/$(PROJECT)-$(VERSION)$(PACKAGE_SUFFIX)/docs/MENU_APP.md
 	ditto docs/HARDWARE_ACCEPTANCE.md \
 		build/package/$(PROJECT)-$(VERSION)$(PACKAGE_SUFFIX)/docs/HARDWARE_ACCEPTANCE.md
+	ditto docs/BLUETOOTH_COEXISTENCE_AUDIT.md \
+		build/package/$(PROJECT)-$(VERSION)$(PACKAGE_SUFFIX)/docs/BLUETOOTH_COEXISTENCE_AUDIT.md
 	@mkdir -p build/package/$(PROJECT)-$(VERSION)$(PACKAGE_SUFFIX)/firmware
 	ditto firmware/README.md \
 		build/package/$(PROJECT)-$(VERSION)$(PACKAGE_SUFFIX)/firmware/README.md

@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.0.6 - in development
+
+### Scan and transport architecture
+
+- Added the transport-neutral RtwRegulatoryPolicy foundation. Country
+  power-domain mapping is separate from DFS-region/channel classification;
+  known system-region profiles are bounded, worldwide/unknown profiles fail
+  closed, and the current policy never authorizes TX. DFS channels remain
+  receive-only pending the v0.0.7 regulatory and power-validation milestone.
+- Added a separate fixed-size user-client selector for the alpha2 region code.
+  The CLI and menu application source it from macOS locale APIs; the kext stores
+  and reports the bounded lookup result without altering the legacy command ABI.
+- Documented the current layer boundary in `docs/ARCHITECTURE.md`: scan and
+  MGMTQ logic are transport-neutral, while PCI/DMA, lifecycle, and the
+  `IOEthernetController` frontend remain adapter-owned.
+- Moved scan phase ownership into the transport-neutral
+  `RTL8822CScanController`; the existing `IOEthernetController` remains the
+  hardware adapter.
+- Added Linux-ordered scan transitions for DIG coverage, receive filtering,
+  and firmware scan notification (`H2C 0x59` when supported). Scan completion
+  closes that transaction before a queued connection starts.
+- Made scan firmware closure an explicit asynchronous `Leave` phase. C2H
+  `0x38` completion is observed without blocking the work loop; a bounded
+  timeout cancels the scan, keeps output stopped, blocks a new scan until a
+  lifecycle H2C reset, and prevents queued connection dispatch before cleanup.
+- Serialized MGMTQ pointer sampling, descriptor construction, DMA sync, and
+  doorbell updates with a dedicated lock. Probe requests retry once after a
+  bounded ring-pressure delay.
+- Unified target BSS selection across `DirectedScan` and `Connect`: fresh
+  transmit-capable BSS observations are preferred over stale entries before
+  selecting the highest RSSI. `DirectedScan` probes up to two known
+  transmit-capable channels (covering dual-band SSIDs) with two active 55-ms
+  dwells per channel, joins an already-running scan instead of failing with
+  `kIOReturnBusy`, tears down incomplete unauthorized connection attempts
+  before scanning, and falls back to a full channel sweep when the cached
+  observation is older than 60 seconds or predates a completed directed scan.
+- Restored the post-scan `fresh-sweep` connection path so `Connect` after a
+  completed scan or `DirectedScan` does not fail with `kIOReturnNotReady` when a
+  cached BSS misses a single probe response, and updated `rtl8822cctl connect`
+  to automatically run a directed scan when the cache is older than 10 seconds.
+- Synchronized connected-scan output pausing with `beqLock` so the independent
+  `IOBasicOutputQueue` service thread cannot enqueue new BEQ descriptors or
+  re-arm queue service while an off-channel scan excursion is draining or tuned
+  away from the home channel.
+- Generated `AppIcon.icns` for `RealtekRTL8822CMenu.app` during build from
+  `app/Assets/AppIcon.appiconset`.
+
+### Security and coexistence
+
+- Preserve WPA and RSN information elements independently. Mixed WPA/WPA2
+  advertisements select only a validated RSN PSK/CCMP suite; WPA1/TKIP,
+  Enterprise, SAE, PMF-required, and malformed suites remain fail-closed.
+- Reject truncated scan IE lists and malformed optional RSN fields. Privacy-only
+  and oversized security advertisements remain secured and unsupported.
+- Keep the original protocol-v2 snapshot selector compatible with older apps:
+  unsupported protection uses a legacy secured value, never Open. A separate
+  v3 selector provides explicit unsupported-security and connection eligibility;
+  the new app falls back to v2 with older kexts and rejects unknown security values.
+- Retain the proven WLAN-only coexistence grant policy (`Ind38=0x00007703`) at
+  startup, resume, and association while documenting the Bluetooth coexistence
+  boundary in `docs/BLUETOOTH_COEXISTENCE_AUDIT.md`; dynamic BT report/TDMA
+  arbitration remains out of scope.
+
 ## 0.0.5 - 2026-08-17
 
 ### macOS compatibility

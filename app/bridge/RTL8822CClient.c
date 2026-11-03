@@ -108,6 +108,73 @@ static void RTWSecureZero(void* pointer, size_t size) {
     while (size--) *bytes++ = 0;
 }
 
+static bool RTWValidRegionAlpha2(const char* alpha2) {
+    if (!alpha2 || strnlen(alpha2, 3) != 2) return false;
+    if (alpha2[0] == '0' && alpha2[1] == '0') return true;
+    return alpha2[0] >= 'A' && alpha2[0] <= 'Z' &&
+           alpha2[1] >= 'A' && alpha2[1] <= 'Z';
+}
+
+int32_t RTWClientSendSystemRegion(const char* alpha2) {
+    if (!RTWValidRegionAlpha2(alpha2)) return kIOReturnBadArgument;
+    io_service_t service = RTWCopyService();
+    if (!service) return kIOReturnNotFound;
+
+    io_connect_t connection = IO_OBJECT_NULL;
+    kern_return_t result = IOServiceOpen(
+        service, mach_task_self(), RTL8822C_USER_CLIENT_TYPE, &connection);
+    IOObjectRelease(service);
+    if (result != kIOReturnSuccess) return result;
+
+    struct RTL8822CUserClientRegion region;
+    memset(&region, 0, sizeof(region));
+    region.version = RTL8822C_REGION_HANDOFF_VERSION;
+    region.alpha2[0] = alpha2[0];
+    region.alpha2[1] = alpha2[1];
+    result = IOConnectCallStructMethod(
+        connection, kRTL8822CUserClientSelectorSetSystemRegion,
+        &region, sizeof(region), NULL, NULL);
+    RTWSecureZero(&region, sizeof(region));
+    IOServiceClose(connection);
+    return result;
+}
+
+int32_t RTWClientSyncSystemRegion(void) {
+    CFLocaleRef locale = CFLocaleCopyCurrent();
+    if (!locale) return kIOReturnNotFound;
+    CFTypeRef value = CFLocaleGetValue(locale, kCFLocaleCountryCode);
+    char alpha2[16] = {0};
+    bool copied = false;
+    if (!value) {
+        strlcpy(alpha2, "00", sizeof(alpha2));
+        copied = true;
+    } else if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        if (CFStringGetLength((CFStringRef)value) == 2 &&
+            CFStringGetCString((CFStringRef)value, alpha2,
+                               sizeof(alpha2), kCFStringEncodingASCII)) {
+            copied = true;
+        } else {
+            strlcpy(alpha2, "00", sizeof(alpha2));
+            copied = true;
+        }
+    } else {
+        strlcpy(alpha2, "00", sizeof(alpha2));
+        copied = true;
+    }
+    CFRelease(locale);
+    if (!copied) return kIOReturnBadArgument;
+
+    // Apple locale APIs may return lower-case ISO codes. Normalize those to
+    // the alpha2 form consumed by the bounded regulatory profile table.
+    if (alpha2[0] >= 'a' && alpha2[0] <= 'z')
+        alpha2[0] = (char)(alpha2[0] - 'a' + 'A');
+    if (alpha2[1] >= 'a' && alpha2[1] <= 'z')
+        alpha2[1] = (char)(alpha2[1] - 'a' + 'A');
+    if (!RTWValidRegionAlpha2(alpha2))
+        strlcpy(alpha2, "00", sizeof(alpha2));
+    return RTWClientSendSystemRegion(alpha2);
+}
+
 int32_t RTWClientSendCommand(uint32_t command, const char* ssid,
                              const char* password, uint32_t enabled) {
     io_service_t service = RTWCopyService();
@@ -161,26 +228,46 @@ int32_t RTWClientCopyScanSnapshotJSON(char* output, size_t outputCapacity) {
     memset(&snapshot, 0, sizeof(snapshot));
     size_t snapshotSize = sizeof(snapshot);
     result = IOConnectCallStructMethod(
-        connection, kRTL8822CUserClientSelectorScanSnapshot,
+        connection, kRTL8822CUserClientSelectorScanSnapshotV3,
         NULL, 0, &snapshot, &snapshotSize);
+    uint32_t expectedVersion = RTL8822C_SCAN_SNAPSHOT_VERSION;
+    if (result == kIOReturnUnsupported) {
+        // A v0.0.3-v0.0.5 kext only implements the original snapshot selector.
+        memset(&snapshot, 0, sizeof(snapshot));
+        snapshotSize = sizeof(snapshot);
+        expectedVersion = RTL8822C_USER_CLIENT_PROTOCOL_VERSION;
+        result = IOConnectCallStructMethod(
+            connection, kRTL8822CUserClientSelectorScanSnapshot,
+            NULL, 0, &snapshot, &snapshotSize);
+    }
     IOServiceClose(connection);
     if (result != kIOReturnSuccess) return result;
-    if (snapshotSize != sizeof(snapshot) ||
-        snapshot.version != RTL8822C_USER_CLIENT_PROTOCOL_VERSION ||
-        snapshot.entrySize != sizeof(struct RTL8822CUserClientScanEntry) ||
-        snapshot.count > RTL8822C_SCAN_SNAPSHOT_MAX_ENTRIES) {
+    if (snapshotSize != sizeof(snapshot) || snapshot.version != expectedVersion)
+        return kIOReturnBadMessageID;
+    return RTWClientFormatScanSnapshotJSON(&snapshot, output, outputCapacity);
+}
+
+int32_t RTWClientFormatScanSnapshotJSON(
+    const struct RTL8822CUserClientScanSnapshot* snapshot,
+    char* output, size_t outputCapacity) {
+    if (!snapshot || !output || outputCapacity == 0) return kIOReturnBadArgument;
+    output[0] = '\0';
+    if ((snapshot->version != RTL8822C_USER_CLIENT_PROTOCOL_VERSION &&
+         snapshot->version != RTL8822C_SCAN_SNAPSHOT_VERSION) ||
+        snapshot->entrySize != sizeof(struct RTL8822CUserClientScanEntry) ||
+        snapshot->count > RTL8822C_SCAN_SNAPSHOT_MAX_ENTRIES) {
         return kIOReturnBadMessageID;
     }
 
     size_t used = 0;
     char header[96];
     snprintf(header, sizeof(header), "{\"version\":%u,\"generation\":%u,\"entries\":[",
-             snapshot.version, snapshot.generation);
+             snapshot->version, snapshot->generation);
     if (!RTWAppendJSON(output, outputCapacity, &used, header))
         return kIOReturnNoSpace;
 
-    for (uint32_t index = 0; index < snapshot.count; index++) {
-        const struct RTL8822CUserClientScanEntry* entry = &snapshot.entries[index];
+    for (uint32_t index = 0; index < snapshot->count; index++) {
+        const struct RTL8822CUserClientScanEntry* entry = &snapshot->entries[index];
         if (entry->ssidLength > 32 || entry->reserved != 0) return kIOReturnBadMessageID;
         char prefix[320];
         snprintf(prefix, sizeof(prefix),

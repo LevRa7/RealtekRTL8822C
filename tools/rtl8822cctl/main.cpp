@@ -161,6 +161,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Use macOS Language & Region as a policy input. The driver still keeps
+    // unknown regions fail-closed and does not enable DFS transmission here.
+    kern_return_t regionResult = RTWClientSyncSystemRegion();
+    if (regionResult != kIOReturnSuccess && regionResult != kIOReturnUnsupported)
+        std::cerr << "Unable to synchronize the macOS system region (0x"
+                  << std::hex << regionResult << std::dec << ").\n";
+
     if (cmd == "bss") {
         char snapshot[64 * 1024];
         kern_return_t kr = RTWClientCopyScanSnapshotJSON(snapshot, sizeof(snapshot));
@@ -193,6 +200,13 @@ int main(int argc, char* argv[]) {
             "DriverStatus",
             "WiFiStatus",
             "ConnectedSSID",
+            "SystemRegionCode",
+            "SystemRegionReceived",
+            "SystemRegionPolicy",
+            "SystemRegionPowerDomain2GHz",
+            "SystemRegionPowerDomain5GHz",
+            "SystemRegionDfsRegion",
+            "DFSChannelTxEnabled",
             "ScanResults",
             "Hardware_CHIP_VERSION",
 #if RTW_DEBUG
@@ -387,6 +401,37 @@ int main(int argc, char* argv[]) {
 
         kern_return_t kr = RTWClientSendCommand(
             kRTL8822CUserCommandConnect, ssid.c_str(), pwd.c_str(), 0);
+        if (kr == kIOReturnNotReady) {
+            kern_return_t scanKr = RTWClientSendCommand(
+                kRTL8822CUserCommandDirectedScan, ssid.c_str(), "", 0);
+            if (scanKr == kIOReturnSuccess || scanKr == kIOReturnBusy) {
+                std::string state;
+                bool observedActive = (scanKr == kIOReturnBusy);
+                bool completed = false;
+                for (int i = 0; i < 160; i++) {
+                    if (readStringProperty(service, CFSTR("ScanState"), state)) {
+                        if (state.find("active=1") != std::string::npos) {
+                            observedActive = true;
+                            usleep(100000);
+                            continue;
+                        }
+                        if (state.find("result=cancelled") != std::string::npos)
+                            break;
+                        if (state.find("result=complete") != std::string::npos &&
+                            (observedActive ||
+                             state.find("directed=1") != std::string::npos)) {
+                            completed = true;
+                            break;
+                        }
+                    }
+                    usleep(100000);
+                }
+                if (completed) {
+                    kr = RTWClientSendCommand(
+                        kRTL8822CUserCommandConnect, ssid.c_str(), pwd.c_str(), 0);
+                }
+            }
+        }
         std::fill(pwd.begin(), pwd.end(), '\0');
 
         if (kr == kIOReturnSuccess) {

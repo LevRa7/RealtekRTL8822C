@@ -1,6 +1,6 @@
 # RealtekRTL8822CMenu
 
-`RealtekRTL8822CMenu.app` is the v0.0.5 native macOS menu bar frontend for the
+`RealtekRTL8822CMenu.app` is the v0.0.6 development native macOS menu bar frontend for the
 RealtekRTL8822C driver. It provides a familiar Wi-Fi control surface without
 claiming integration with Apple's private Wi-Fi framework.
 
@@ -9,10 +9,15 @@ claiming integration with Apple's private Wi-Fi framework.
 - menu bar icon reflecting enabled, connecting, connected, disconnected, and
   unavailable states, with four connected-signal levels;
 - current SSID and driver status;
+- system-region alpha2 handoff from macOS Language & Region for future
+  regulatory-policy use; this does not enable DFS transmission;
 - BSSID-preserving network list sorted by signal strength, including distinct
   hidden, same-name, receive-only, and DFS BSS entries;
 - open and WPA2-Personal connection, including **Join Other Network...** for
   directed visible or hidden SSID discovery;
+- mixed WPA/WPA2 entries retain their BSSID and are connectable only when the
+  RSN advertisement is PSK/CCMP; unsupported legacy suites remain visible but
+  disabled;
 - cancellable connection attempts that queue safely behind an active scan;
 - password prompt, retry after invalid credentials, explicit replacement or
   forgetting, and per-SSID storage in the macOS user Keychain;
@@ -68,8 +73,15 @@ than the currently connected AP.
 
 ## Driver requirement
 
-The app requires the matching v0.0.5 kext. It communicates through a
-fixed-size, versioned `IOUserClient` available only to the active local user.
+The v0.0.6 app requests scan snapshot v3 for explicit unsupported-security
+labels and connection eligibility. It falls back to the original v2 selector
+with older kexts. A new kext also preserves the v2 response for older apps:
+unsupported protection appears as secured WPA/WPA2 instead of Open, but those
+apps cannot display the explicit unsupported label. Connection enforcement
+remains in the kext. Use the matching app for the complete v0.0.6 presentation.
+
+Commands continue to use the fixed-size protocol-v2 `IOUserClient`, available
+only to the active local user.
 No privileged helper, `sudo`, shell command, arbitrary registry-property write,
 DMA mapping, or register-control method is exposed.
 
@@ -109,7 +121,7 @@ Compatibility Report** with bounded public fields.
 build/app/RealtekRTL8822CMenu.app
 ```
 
-The v0.0.5 GitHub Release asset `RealtekRTL8822CMenu-0.0.5.zip` contains only
+The v0.0.6 development asset `RealtekRTL8822CMenu-0.0.6.zip` contains only
 the Release application bundle. Install the matching Release or Debug kext
 separately; the standalone application archive does not contain a driver.
 

@@ -206,6 +206,16 @@ struct CredentialLifecycleModel {
 int main() {
     static_assert(sizeof(RTL8822CUserClientCommand) == 116,
                   "user-client ABI changed");
+    static_assert(sizeof(RTL8822CUserClientRegion) == 12,
+                  "region handoff ABI changed");
+    static_assert(kRTL8822CUserClientSelectorCount == 4,
+                  "user-client selector count changed");
+    static_assert(kRTL8822CUserClientSelectorCommand == 0 &&
+                  kRTL8822CUserClientSelectorScanSnapshot == 1 &&
+                  kRTL8822CUserClientSelectorScanSnapshotV3 == 2 &&
+                  kRTL8822CUserClientSelectorSetSystemRegion == 3 &&
+                  kRTL8822CUserClientSelectorCount == 4,
+                  "user-client selector ABI changed");
     static_assert(sizeof(RTL8822CUserClientScanEntry) == 64,
                   "scan-entry ABI changed");
     static_assert(sizeof(RTL8822CUserClientScanSnapshot) == 2064,
@@ -214,6 +224,31 @@ int main() {
                   "connectable flag changed");
     static_assert(kRTL8822CScanEntryDfsRequired == (1U << 7),
                   "DFS flag changed");
+
+    RTL8822CUserClientRegion region = {};
+    region.version = RTL8822C_REGION_HANDOFF_VERSION;
+    region.alpha2[0] = 'U';
+    region.alpha2[1] = 'S';
+    assert(RTL8822CUserClientRegionIsValid(&region));
+    region.alpha2[0] = '0';
+    region.alpha2[1] = '0';
+    assert(RTL8822CUserClientRegionIsValid(&region));
+    region.alpha2[0] = 'u';
+    region.alpha2[1] = 's';
+    assert(!RTL8822CUserClientRegionIsValid(&region));
+    region.alpha2[0] = 'U';
+    region.alpha2[1] = 'S';
+    region.padding = 1;
+    assert(!RTL8822CUserClientRegionIsValid(&region));
+    region.padding = 0;
+    region.reserved = 1;
+    assert(!RTL8822CUserClientRegionIsValid(&region));
+    region.reserved = 0;
+    region.alpha2[2] = 'X';
+    assert(!RTL8822CUserClientRegionIsValid(&region));
+    region.alpha2[2] = '\0';
+    region.version++;
+    assert(!RTL8822CUserClientRegionIsValid(&region));
 
     RTL8822CUserClientCommand command = {};
     command.version = RTL8822C_USER_CLIENT_PROTOCOL_VERSION;
