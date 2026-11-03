@@ -36,6 +36,9 @@ install or modify OpenCore.
   fallback.
 - Synchronized connected-scan BEQ output pausing under `beqLock` so off-channel
   scan excursions drain cleanly under active traffic without output-queue races.
+- Added automatic network reconnection after S3 sleep/wake: the pre-sleep
+  network is re-probed upon wake and rejoined with the saved PMK if present,
+  or left cleanly idle without errors if unavailable.
 
 ## Security, coexistence, and regulatory preparation
 

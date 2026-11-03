@@ -303,6 +303,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var scanRunning = false
     private var statusMessage = "Loading…"
     private var connectionPending = false
+    private var localConnectionOperationInFlight = false
     private var localConnectionCancellationRequested = false
     private var signalStrength: Int?
     private var sessionCredentials: [String: (password: String,
@@ -417,6 +418,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             scanSnapshotLoadGeneration &+= 1
             scanSnapshotLoadPending = false
             connectionPending = false
+            localConnectionOperationInFlight = false
             switch driverAvailability {
             case .initializationFailed:
                 let stage = client.property("RTL8822CStartStage") ?? "unknown stage"
@@ -438,11 +440,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let state = client.property("InterfaceState") ?? "Unavailable"
         let explicit = client.property("InterfaceUserEnabled")
         wifiEnabled = explicit.map { $0 == "true" } ?? (state != "Disabled")
+        let previousConnectedSSID = connectedSSID
+        let previousConnectionPending = connectionPending
+        let previousWifiEnabled = wifiEnabled
         connectedSSID = client.property("ConnectedSSID") ?? ""
         let wifiStatus = client.property("WiFiStatus") ?? "Unavailable"
         let connectionResult = client.property("ConnectionResult") ?? "none"
         let connectionPhase = client.property("ConnectionPhase") ?? "idle"
-        if connectionResult == "pending" { connectionPending = true }
+        if localConnectionOperationInFlight {
+            if connectionResult == "pending" { connectionPending = true }
+        } else {
+            // Driver-initiated connections (post-wake reconnect) have no local
+            // completion handler, so mirror the driver state in both directions.
+            connectionPending = connectionResult == "pending" ||
+                wifiStatus == "Connecting" || wifiStatus == "WPAHandshake"
+            if connectedSSID != previousConnectedSSID ||
+                connectionPending != previousConnectionPending ||
+                wifiEnabled != previousWifiEnabled {
+                DispatchQueue.main.async { [weak self] in self?.rebuildMenu() }
+            }
+        }
         signalStrength = client.property("SignalStrength").flatMap(Int.init)
         statusMessage = connectionPending ?
             connectionPhaseDescription(connectionPhase) :
@@ -822,8 +839,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         scanMenuItem?.isEnabled = false
         performAsync { [client] in
             let result = client.send(.scan)
-            guard result == ioSuccess else { return result }
-            var observedActiveScan = false
+            guard result == ioSuccess || result == ioBusy else { return result }
+            var observedActiveScan = result == ioBusy
             for _ in 0..<80 {
                 let state = client.property("ScanState") ?? ""
                 if state.contains("active=1") {
@@ -955,6 +972,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let operationGeneration = connectionOperationGeneration
         localConnectionCancellationRequested = false
         connectionPending = true
+        localConnectionOperationInFlight = true
         statusMessage = "Connecting to \(network.ssid)…"
         statusItem.button?.image = WiFiStatusGlyph.image(level: 0)
         statusItem.button?.toolTip = statusMessage
@@ -1021,6 +1039,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 return
             }
             self.connectionPending = false
+            self.localConnectionOperationInFlight = false
             self.refreshStatus()
             if self.localConnectionCancellationRequested || result == ioAborted {
                 self.localConnectionCancellationRequested = false

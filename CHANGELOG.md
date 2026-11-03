@@ -1,6 +1,15 @@
 # Changelog
 
-## 0.0.6 - in development
+## 0.0.6 - 2026-11-03
+
+### Lifecycle
+
+- Added automatic reconnection after S3 sleep/wake. The previous network is
+  re-checked first with a directed probe on its old channel, then with a full
+  sweep; if it is present with unchanged security it is rejoined, otherwise the
+  driver stays idle without reporting a connection error. Manual interface
+  down/up and explicit disconnects never trigger it.
+- Fixed `RTL8822CStartStage` being reset to `firmware-download` on every wake.
 
 ### Scan and transport architecture
 

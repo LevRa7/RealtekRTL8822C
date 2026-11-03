@@ -1,7 +1,7 @@
 # RealtekRTL8822C
 
 RealtekRTL8822C is an x86_64 macOS PCIe driver for the Realtek RTL8822CE
-(`10ec:c822`). Version `0.0.6` is the current development release.
+(`10ec:c822`). Version `0.0.6` is the current release.
 
 The driver is implemented as an `IOEthernetController` with a native menu bar
 application, `RealtekRTL8822CMenu`, and the companion command-line utility

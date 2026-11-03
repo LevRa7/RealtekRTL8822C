@@ -90,7 +90,7 @@ diagnostic overhead:
 - runtime-confirm both Debug and Release on the reference RTL8822CE cut D
   hardware under macOS 14 Sonoma and macOS 15.
 
-## v0.0.6 - scan compatibility and transport preparation
+## v0.0.6 - released
 
 Version 0.0.6 corrects scan, connection, and protocol behavior while creating
 modular boundaries for later driver development. Releases through v0.0.9 keep
@@ -114,6 +114,8 @@ the `IOEthernetController` frontend; Skywalk is a separate future build variant.
 - parse mixed WPA/WPA2 capability sets without selecting an unsafe suite, and
   preserve old scan-snapshot compatibility while reporting unsupported security
   explicitly to newer clients;
+- add automatic post-sleep network reconnection with presence and security
+  verification before attempting association;
 - update the CLI, menu application, architecture documentation, and hardware
   acceptance procedures;
 - close the code, build, and hardware acceptance gates for the scan, lifecycle,

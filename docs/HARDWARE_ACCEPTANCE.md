@@ -201,7 +201,12 @@ While connected:
 2. Confirm the driver remains idle until an explicit reconnect.
 3. Reconnect and verify ordinary protected traffic.
 4. Sleep for at least thirty seconds.
-5. Wake, reconnect explicitly, and verify DHCP, DNS, download, and upload.
+5. Wake, confirm the driver automatically verifies and reconnects to the
+   pre-sleep network without user intervention, and verify DHCP, DNS, download,
+   and upload.
+6. Sleep while connected, power off or move out of range of the AP, wake, and
+   confirm the driver transitions cleanly to idle without reporting a
+   connection failure.
 
 Repeat at least ten sleep/wake cycles. Reject lost `IFF_RUNNING`, failed packet
 filter restoration, stale keys, disabled PCI bus mastering after successful

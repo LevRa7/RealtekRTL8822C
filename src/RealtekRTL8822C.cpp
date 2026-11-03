@@ -641,6 +641,11 @@ private:
     bool restoreConnectedScanHome();
     void clearPendingConnect();
     IOReturn runPendingConnect();
+    void saveSleepReconnectCandidate();
+    void clearSleepReconnectCandidate();
+    void startWakeReconnectScanIfNeeded();
+    void runWakeReconnectAfterScan(bool cancelled, bool restored,
+                                   bool hadHome);
     void publishScanResults();
     void pruneScanResults(uint64_t maxAgeNs);
     void parseBeaconOrProbeResponse(const UInt8* frame, UInt32 len, int signalDbm);
@@ -938,6 +943,18 @@ private:
     UInt8 scanDirectedChannel;
     char lastDirectedScanSsid[33];
     uint64_t lastDirectedScanCompletedTime;
+    uint64_t lastScanStartedTime;
+    uint64_t lastResumeTime;
+    bool runningWakeReconnect;
+    bool sleepReconnectCandidateValid;
+    bool wakeReconnectPending;
+    bool wakeReconnectScanActive;
+    bool wakeReconnectFullSweepTried;
+    char sleepReconnectSsid[33];
+    UInt8 sleepReconnectChannel;
+    RTL8822CSecurityMode sleepReconnectSecurityMode;
+    UInt8 sleepReconnectPmk[32];
+    bool sleepReconnectPmkValid;
     bool pendingConnectValid;
     char pendingConnectSsid[33];
     char pendingConnectPassword[65];
@@ -1697,6 +1714,10 @@ bool RealtekRTL8822C::init(OSDictionary* dictionary) {
     scanDirectedChannel = 0;
     memset(lastDirectedScanSsid, 0, sizeof(lastDirectedScanSsid));
     lastDirectedScanCompletedTime = 0;
+    lastScanStartedTime = 0;
+    lastResumeTime = 0;
+    runningWakeReconnect = false;
+    clearSleepReconnectCandidate();
     pendingConnectValid = false;
     memset(pendingConnectSsid, 0, sizeof(pendingConnectSsid));
     memset(pendingConnectPassword, 0, sizeof(pendingConnectPassword));
@@ -1987,8 +2008,17 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
         memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
         scanDirectedChannel = 0;
         scanDirectedChannelCount = 0;
+        bool attachWakeReconnect = wakeReconnectPending &&
+                                   !wakeReconnectScanActive &&
+                                   sleepReconnectCandidateValid &&
+                                   sleepReconnectSsid[0] != '\0';
+        if (attachWakeReconnect) {
+            strlcpy(scanDirectedSsid, sleepReconnectSsid,
+                    sizeof(scanDirectedSsid));
+        }
         traceEvent("scan:requested");
         if (!startConnectedScan()) {
+            memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
             if (scanHardwareClosureUnknown) {
                 setProperty("DriverStatus",
                             "Scan blocked: previous firmware scan transaction is unknown; reset required");
@@ -1997,6 +2027,10 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
             setProperty("DriverStatus",
                         "Scan could not start in the current interface state");
             return kIOReturnNotReady;
+        }
+        if (attachWakeReconnect) {
+            wakeReconnectScanActive = true;
+            wakeReconnectFullSweepTried = true;
         }
         return kIOReturnSuccess;
     } else if (cmd->isEqualTo("DirectedScan")) {
@@ -2007,6 +2041,9 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
         if (!requestedSsid || requestedSsid[0] == '\0' ||
             strlen(requestedSsid) > 32)
             return kIOReturnBadArgument;
+        wakeReconnectPending = false;
+        wakeReconnectScanActive = false;
+        wakeReconnectFullSweepTried = false;
         if (scanInProgress) {
             if (scanDirectedSsid[0] == '\0') {
                 strlcpy(scanDirectedSsid, requestedSsid,
@@ -2042,9 +2079,11 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
         }
         return kIOReturnSuccess;
     } else if (cmd->isEqualTo("Disconnect")) {
+        clearSleepReconnectCandidate();
         disconnectFromNetwork("user", true);
         return kIOReturnSuccess;
     } else if (cmd->isEqualTo("CancelConnection")) {
+        clearSleepReconnectCandidate();
         if (scanInProgress) {
             finishConnectedScan(true, "connection-cancelled", true);
             if (connectionAttemptActive)
@@ -2079,6 +2118,7 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
             strlen(requestedSsid) > 32 ||
             !passwordText || strlen(passwordText) > 64)
             return kIOReturnBadArgument;
+        if (!runningWakeReconnect) clearSleepReconnectCandidate();
         if (scanHardwareClosureUnknown) {
             setProperty("DriverStatus",
                         "Connection blocked: previous firmware scan transaction is unknown; reset required");
@@ -2154,6 +2194,8 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
                 scanNow - lastDirectedScanCompletedTime, &directedScanAgeNs);
         }
         if (found_idx >= 0 && customScanResults[found_idx].last_seen_time != 0 &&
+            (lastResumeTime == 0 ||
+             customScanResults[found_idx].last_seen_time >= lastResumeTime) &&
             scanNow >= customScanResults[found_idx].last_seen_time) {
             absolutetime_to_nanoseconds(
                 scanNow - customScanResults[found_idx].last_seen_time,
@@ -2165,7 +2207,8 @@ IOReturn RealtekRTL8822C::setPropertiesGated(OSObject *properties) {
         bool useRecentScan = found_idx >= 0 &&
                              scanAgeNs <= kRtwRecentScanMaxAgeNs &&
                              resultAgeNs <= kRtwRecentScanMaxAgeNs;
-        bool hasFreshSweep = runningPendingConnect || directedScanFresh ||
+        bool hasFreshSweep = runningWakeReconnect || runningPendingConnect ||
+                             directedScanFresh ||
                              (found_idx >= 0 && scanAgeNs <= kRtwRecentScanMaxAgeNs);
         if (useRecentScan) {
             traceEvent("connect:recent-scan-cache");
@@ -2612,6 +2655,7 @@ void RealtekRTL8822C::activateNetworkDataPath(const char* reason) {
              (unsigned int)(netif ? netif->getFlags() : 0),
              (netif && (netif->getFlags() & IFF_UP)) ? 1 : 0);
     RTW_DEBUG_PROPERTY("Debug_Link_Lifecycle", db);
+    saveSleepReconnectCandidate();
     if (connectionAttemptActive)
         publishConnectionAttempt("connected", "success", "none");
     publishLinkEvent("connected", targetSsid,
@@ -2622,6 +2666,10 @@ void RealtekRTL8822C::activateNetworkDataPath(const char* reason) {
 void RealtekRTL8822C::runConnectionWatchdog() {
     reconcileInterfaceStateFromBsd();
     processRxReorderTimeouts();
+    if (wakeReconnectPending && !wakeReconnectScanActive && interfaceEnabled &&
+        !hardwareSuspended) {
+        startWakeReconnectScanIfNeeded();
+    }
     if (connState == CONN_STATE_CONNECTING_AUTH || connState == CONN_STATE_CONNECTING_ASSOC) {
         UInt32 phaseAttempt = connState == CONN_STATE_CONNECTING_AUTH ?
             authPhaseAttemptId : assocPhaseAttemptId;
@@ -3065,6 +3113,7 @@ void RealtekRTL8822C::rxPacketPoolTimerFired(OSObject* owner,
 
 void RealtekRTL8822C::free(void) {
     clearPendingConnect();
+    clearSleepReconnectCandidate();
     teardownRxPacketPool();
     resetRxBaSessions(false);
     resetWpaState(true);
@@ -4735,7 +4784,9 @@ void RealtekRTL8822C::stop(IOService* provider) {
     if (scanInProgress)
         finishConnectedScan(true, "driver-stop", (scanController.mode() == RTL8822CScanController::Mode::Connected), false);
     clearPendingConnect();
+    clearSleepReconnectCandidate();
     if (hardwareReady && !hardwareSuspended) suspendHardware();
+    clearSleepReconnectCandidate();
     hardwareReady = false;
     portAuthorized = false;
     resetRxBaSessions(false);
@@ -5080,6 +5131,13 @@ bool RealtekRTL8822C::rollbackFailedResume(const char* stage) {
 bool RealtekRTL8822C::suspendHardware() {
     if (hardwareSuspended) return true;
 
+    if (connState == CONN_STATE_CONNECTED && portAuthorized)
+        saveSleepReconnectCandidate();
+    wakeReconnectPending = sleepReconnectCandidateValid &&
+                           !interfaceUserDisabled;
+    wakeReconnectScanActive = false;
+    wakeReconnectFullSweepTried = false;
+
     if (scanInProgress)
         finishConnectedScan(true, "system-sleep", (scanController.mode() == RTL8822CScanController::Mode::Connected), false);
     interfaceEnabledBeforeSleep = interfaceEnabled;
@@ -5151,14 +5209,25 @@ bool RealtekRTL8822C::resumeHardware() {
     interfaceEnabled = interfaceEnabledBeforeSleep;
     powerState = APPLE80211_POWER_ON;
     lifecycleResumeCount++;
+    clock_get_uptime(&lastResumeTime);
+    if (wakeReconnectPending &&
+        (!sleepReconnectCandidateValid || interfaceUserDisabled)) {
+        clearSleepReconnectCandidate();
+    }
     if (interruptSource) interruptSource->enable();
     enableHardwareInterrupts();
-    if (scanTimer) scanTimer->setTimeoutMS(500);
+    if (scanTimer) {
+        scanTimer->setTimeoutMS(
+            (wakeReconnectPending && interfaceEnabled) ? 100 : 500);
+    }
     setLinkStatus(kIONetworkLinkValid);
     setProperty("PowerState", "Awake");
     setProperty("InterfaceState", interfaceEnabled ? "Enabled" : "Disabled");
     setProperty("WiFiStatus", "Idle");
-    setProperty("DriverStatus", "Hardware resumed; reconnect required");
+    setProperty("DriverStatus",
+                wakeReconnectPending ?
+                    "Hardware resumed; checking for previous network" :
+                    "Hardware resumed; reconnect required");
     publishLifecycleInvariant("resume-complete", true);
     return true;
 }
@@ -5553,7 +5622,7 @@ bool RealtekRTL8822C::downloadFirmware() {
         return false;
     }
 
-    publishStartStage(10, "firmware-download");
+    if (!hardwareReady) publishStartStage(10, "firmware-download");
 
     if (!macInitSystemCfg()) {
         setProperty("DriverStatus", "Failed macInitSystemCfg");
@@ -5847,7 +5916,16 @@ IOReturn RealtekRTL8822C::setInterfaceEnabledGated(bool enabled) {
         interfaceEnabled = true;
         setLinkStatus(kIONetworkLinkValid);
         setProperty("InterfaceState", "Enabled");
-        setProperty("DriverStatus", "Network interface enabled; reconnect required");
+        if (wakeReconnectPending && sleepReconnectCandidateValid &&
+            !interfaceUserDisabled) {
+            setProperty("DriverStatus",
+                        "Hardware resumed; checking for previous network");
+            if (scanTimer) scanTimer->setTimeoutMS(100);
+        } else {
+            clearSleepReconnectCandidate();
+            setProperty("DriverStatus",
+                        "Network interface enabled; reconnect required");
+        }
         publishLifecycleInvariant("interface-enable", true);
         return kIOReturnSuccess;
     }
@@ -5873,6 +5951,7 @@ IOReturn RealtekRTL8822C::setInterfaceEnabledGated(bool enabled) {
 
 IOReturn RealtekRTL8822C::setUserInterfaceEnabledGated(bool enabled) {
     interfaceUserDisabled = !enabled;
+    if (!enabled) clearSleepReconnectCandidate();
     setProperty("InterfaceUserEnabled", enabled ? kOSBooleanTrue :
                                                  kOSBooleanFalse);
     return setInterfaceEnabledGated(enabled);
@@ -9994,6 +10073,8 @@ int RealtekRTL8822C::selectBestBssForSsid(const char* ssid, uint64_t now,
 
         bool fresh = false;
         if (now != 0 && customScanResults[i].last_seen_time != 0 &&
+            (lastResumeTime == 0 ||
+             customScanResults[i].last_seen_time >= lastResumeTime) &&
             now >= customScanResults[i].last_seen_time) {
             UInt64 ageNs = kRtwRecentScanMaxAgeNs + 1;
             absolutetime_to_nanoseconds(
@@ -10140,6 +10221,185 @@ IOReturn RealtekRTL8822C::runPendingConnect() {
     return result;
 }
 
+void RealtekRTL8822C::saveSleepReconnectCandidate() {
+    if (connState != CONN_STATE_CONNECTED || !portAuthorized ||
+        targetSsid[0] == '\0' || targetChannel <= 0 || targetChannel > 255 ||
+        (targetSecurityMode != SECURITY_OPEN &&
+         targetSecurityMode != SECURITY_WPA2) ||
+        (targetSecurityMode == SECURITY_WPA2 && !wpaPmkValid)) {
+        return;
+    }
+    strlcpy(sleepReconnectSsid, targetSsid, sizeof(sleepReconnectSsid));
+    sleepReconnectChannel = static_cast<UInt8>(targetChannel);
+    sleepReconnectSecurityMode = targetSecurityMode;
+    if (targetSecurityMode == SECURITY_WPA2) {
+        memcpy(sleepReconnectPmk, wpaPmk, sizeof(sleepReconnectPmk));
+        sleepReconnectPmkValid = true;
+    } else {
+        RtwWpaCrypto::secureZero(sleepReconnectPmk, sizeof(sleepReconnectPmk));
+        sleepReconnectPmkValid = false;
+    }
+    sleepReconnectCandidateValid = true;
+}
+
+void RealtekRTL8822C::clearSleepReconnectCandidate() {
+    sleepReconnectCandidateValid = false;
+    wakeReconnectPending = false;
+    wakeReconnectScanActive = false;
+    wakeReconnectFullSweepTried = false;
+    memset(sleepReconnectSsid, 0, sizeof(sleepReconnectSsid));
+    sleepReconnectChannel = 0;
+    sleepReconnectSecurityMode = SECURITY_OPEN;
+    RtwWpaCrypto::secureZero(sleepReconnectPmk, sizeof(sleepReconnectPmk));
+    sleepReconnectPmkValid = false;
+}
+
+void RealtekRTL8822C::startWakeReconnectScanIfNeeded() {
+    if (!wakeReconnectPending || wakeReconnectScanActive ||
+        !interfaceEnabled || hardwareSuspended)
+        return;
+    if (!sleepReconnectCandidateValid || sleepReconnectSsid[0] == '\0' ||
+        interfaceUserDisabled || pendingConnectValid ||
+        connState != CONN_STATE_DISCONNECTED) {
+        clearSleepReconnectCandidate();
+        return;
+    }
+    if (scanInProgress) {
+        if (scanDirectedSsid[0] == '\0') {
+            strlcpy(scanDirectedSsid, sleepReconnectSsid,
+                    sizeof(scanDirectedSsid));
+        }
+        wakeReconnectScanActive = true;
+        return;
+    }
+
+    strlcpy(scanDirectedSsid, sleepReconnectSsid, sizeof(scanDirectedSsid));
+    memset(scanDirectedChannels, 0, sizeof(scanDirectedChannels));
+    scanDirectedChannel = 0;
+    scanDirectedChannelCount = 0;
+    if (!wakeReconnectFullSweepTried && sleepReconnectChannel != 0) {
+        for (UInt32 index = 0; index < kRtwScanChannelCount; index++) {
+            if (kRtwScanChannels[index].channel == sleepReconnectChannel) {
+                RTL8822CScanController::Channel entry = {
+                    kRtwScanChannels[index].channel,
+                    kRtwScanChannels[index].active,
+                    static_cast<uint16_t>(
+                        kRtwScanChannels[index].active ? 55 : 110)
+                };
+                scanDirectedChannels[scanDirectedChannelCount++] = entry;
+                if (entry.activeProbe && scanDirectedChannelCount < 4)
+                    scanDirectedChannels[scanDirectedChannelCount++] = entry;
+                scanDirectedChannel = sleepReconnectChannel;
+                break;
+            }
+        }
+        if (scanDirectedChannelCount == 0)
+            wakeReconnectFullSweepTried = true;
+    } else {
+        wakeReconnectFullSweepTried = true;
+    }
+
+    if (!startConnectedScan()) {
+        memset(scanDirectedSsid, 0, sizeof(scanDirectedSsid));
+        scanDirectedChannel = 0;
+        scanDirectedChannelCount = 0;
+        clearSleepReconnectCandidate();
+        setProperty("WiFiStatus", "Idle");
+        setProperty("DriverStatus", "Hardware resumed; reconnect required");
+        return;
+    }
+    wakeReconnectScanActive = true;
+    setProperty("DriverStatus", "Checking for previous network after wake");
+    traceEvent(wakeReconnectFullSweepTried ?
+               "wake:reconnect-full-scan" :
+               "wake:reconnect-directed-scan");
+}
+
+void RealtekRTL8822C::runWakeReconnectAfterScan(bool cancelled, bool restored,
+                                                bool hadHome) {
+    wakeReconnectScanActive = false;
+    if (cancelled || !restored || hadHome || !wakeReconnectPending ||
+        !sleepReconnectCandidateValid || sleepReconnectSsid[0] == '\0' ||
+        interfaceUserDisabled || !interfaceEnabled || hardwareSuspended ||
+        connState != CONN_STATE_DISCONNECTED) {
+        clearSleepReconnectCandidate();
+        return;
+    }
+
+    int bestIdx = -1;
+    for (int i = 0; i < customScanResultsCount; i++) {
+        if (strcmp(customScanResults[i].ssid, sleepReconnectSsid) != 0)
+            continue;
+        if (customScanResults[i].last_seen_time == 0 ||
+            customScanResults[i].last_seen_time < lastScanStartedTime ||
+            (lastResumeTime != 0 &&
+             customScanResults[i].last_seen_time < lastResumeTime))
+            continue;
+        if (customScanResults[i].security_mode !=
+                static_cast<UInt8>(sleepReconnectSecurityMode) ||
+            !rtwChannelCanTransmit(customScanResults[i].channel))
+            continue;
+        if (bestIdx < 0 ||
+            customScanResults[i].rssi > customScanResults[bestIdx].rssi) {
+            bestIdx = i;
+        }
+    }
+
+    if (bestIdx < 0) {
+        if (!wakeReconnectFullSweepTried) {
+            wakeReconnectFullSweepTried = true;
+            startWakeReconnectScanIfNeeded();
+            return;
+        }
+        clearSleepReconnectCandidate();
+        setProperty("WiFiStatus", "Idle");
+        setProperty("DriverStatus",
+                    "Previous network not found after wake; idle");
+        traceEvent("wake:network-absent");
+        return;
+    }
+
+    char ssid[sizeof(sleepReconnectSsid)];
+    strlcpy(ssid, sleepReconnectSsid, sizeof(ssid));
+    RTL8822CSecurityMode secMode = sleepReconnectSecurityMode;
+    char passwordHex[65];
+    memset(passwordHex, 0, sizeof(passwordHex));
+    if (secMode == SECURITY_WPA2) {
+        if (!sleepReconnectPmkValid) {
+            clearSleepReconnectCandidate();
+            return;
+        }
+        static const char kHexDigits[] = "0123456789abcdef";
+        for (size_t i = 0; i < 32; i++) {
+            passwordHex[i * 2] =
+                kHexDigits[(sleepReconnectPmk[i] >> 4) & 0x0f];
+            passwordHex[i * 2 + 1] = kHexDigits[sleepReconnectPmk[i] & 0x0f];
+        }
+        passwordHex[64] = '\0';
+    }
+    clearSleepReconnectCandidate();
+
+    OSDictionary* dictionary = OSDictionary::withCapacity(3);
+    OSString* command = OSString::withCString("Connect");
+    OSString* ssidObject = OSString::withCString(ssid);
+    OSString* passwordObject = OSString::withCString(passwordHex);
+    if (dictionary && command && ssidObject && passwordObject) {
+        dictionary->setObject("Command", command);
+        dictionary->setObject("SSID", ssidObject);
+        dictionary->setObject("Password", passwordObject);
+        traceEvent("wake:auto-reconnect-start");
+        runningWakeReconnect = true;
+        (void)setPropertiesGated(dictionary);
+        runningWakeReconnect = false;
+    }
+    OSSafeReleaseNULL(passwordObject);
+    OSSafeReleaseNULL(ssidObject);
+    OSSafeReleaseNULL(command);
+    OSSafeReleaseNULL(dictionary);
+    RtwWpaCrypto::secureZero(passwordHex, sizeof(passwordHex));
+    memset(ssid, 0, sizeof(ssid));
+}
+
 void RealtekRTL8822C::finishConnectedScan(bool cancelled, const char* reason,
                                        bool restoreHome, bool resumeOutput) {
     if (offchannelScanTimer) offchannelScanTimer->cancelTimeout();
@@ -10179,6 +10439,17 @@ void RealtekRTL8822C::finishConnectedScan(bool cancelled, const char* reason,
         reason = scanController.failureName();
     bool restored = scanController.homeRestored();
     scanInProgress = false;
+    if (!cancelled && restored && !hadHome &&
+        scanController.count() == kRtwScanChannelCount &&
+        lastResumeTime != 0) {
+        int kept = 0;
+        for (int i = 0; i < customScanResultsCount; i++) {
+            if (customScanResults[i].last_seen_time < lastResumeTime) continue;
+            if (kept != i) customScanResults[kept] = customScanResults[i];
+            kept++;
+        }
+        customScanResultsCount = kept;
+    }
     publishScanResults();
     bool directed = scanDirectedSsid[0] != '\0';
     if (!cancelled && restored) {
@@ -10239,7 +10510,14 @@ void RealtekRTL8822C::finishConnectedScan(bool cancelled, const char* reason,
                              "scan:disconnected-cancelled");
     }
 
+    scanFinishPending = false;
+    scanFinishCancelled = false;
+    memset(scanFinishReason, 0, sizeof(scanFinishReason));
+
     if (pendingConnectValid) {
+        wakeReconnectPending = false;
+        wakeReconnectScanActive = false;
+        wakeReconnectFullSweepTried = false;
         if (!cancelled && restored)
             (void)runPendingConnect();
         else {
@@ -10248,10 +10526,9 @@ void RealtekRTL8822C::finishConnectedScan(bool cancelled, const char* reason,
                                          reason ? reason : "scan-cancelled");
             clearPendingConnect();
         }
+    } else if (wakeReconnectPending || wakeReconnectScanActive) {
+        runWakeReconnectAfterScan(cancelled, restored, hadHome);
     }
-    scanFinishPending = false;
-    scanFinishCancelled = false;
-    memset(scanFinishReason, 0, sizeof(scanFinishReason));
 }
 
 bool RealtekRTL8822C::startConnectedScan() {
@@ -10282,6 +10559,7 @@ bool RealtekRTL8822C::startConnectedScan() {
             }
         }
     }
+    clock_get_uptime(&lastScanStartedTime);
     lastScanCompletedTime = 0;
     scanInProgress = true;
 
@@ -10514,8 +10792,12 @@ bool RealtekRTL8822C::scanControllerTune(
 
 bool RealtekRTL8822C::scanControllerProbe(void* context) {
     RealtekRTL8822C* self = static_cast<RealtekRTL8822C*>(context);
-    return self->sendProbeRequest(self->scanDirectedSsid[0] ?
-                                  self->scanDirectedSsid : nullptr);
+    if (self->scanDirectedSsid[0] == '\0')
+        return self->sendProbeRequest(nullptr);
+    bool ok = self->sendProbeRequest(self->scanDirectedSsid);
+    if (self->scanDirectedChannelCount == 0 && self->scanDirectedChannel == 0)
+        ok = self->sendProbeRequest(nullptr) && ok;
+    return ok;
 }
 
 bool RealtekRTL8822C::scanControllerRestoreHome(void* context) {
@@ -11469,6 +11751,10 @@ void RealtekRTL8822C::handleMgmtFrame(const UInt8* frame, UInt32 len) {
 }
 
 void RealtekRTL8822C::disconnectFromNetwork(const char* reason, bool sendDeauth) {
+    const bool keepSleepCandidate = reason &&
+        (strcmp(reason, "system-sleep") == 0 ||
+         (strcmp(reason, "interface-disabled") == 0 && !interfaceUserDisabled));
+    if (!keepSleepCandidate) clearSleepReconnectCandidate();
     if (scanInProgress)
         finishConnectedScan(true, reason ? reason : "disconnect", true);
     RTL8822CConnState previousConnectionState = connState;

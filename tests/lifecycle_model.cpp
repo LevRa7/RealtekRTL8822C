@@ -145,7 +145,61 @@ struct LinkEvents {
     }
 };
 
+struct WakeReconnect {
+    bool candidate = false;
+    bool pending = false;
+    bool userDisabled = false;
+    bool connected = false;
+    unsigned attempts = 0;
+    unsigned errors = 0;
+
+    void connectAuthorized() { connected = true; candidate = true; }
+    // Mirrors disconnectFromNetwork(): only sleep and non-user interface
+    // disable preserve the candidate.
+    void disconnect(const char* reason) {
+        bool keep = std::strcmp(reason, "system-sleep") == 0 ||
+                    (std::strcmp(reason, "interface-disabled") == 0 &&
+                     !userDisabled);
+        if (!keep) { candidate = false; pending = false; }
+        connected = false;
+    }
+    void sleep() {
+        if (connected) disconnect("system-sleep");
+        pending = candidate && !userDisabled;
+    }
+    // Interface enable while awake without suspend drops the candidate.
+    void enable() { if (!pending) candidate = false; }
+    void postWakeScan(bool networkSeen) {
+        if (!pending) return;
+        pending = false;
+        if (!candidate) return;
+        candidate = false;
+        if (networkSeen) { attempts++; connected = true; }
+    }
+};
+
 int main() {
+    WakeReconnect present;
+    present.connectAuthorized();
+    present.sleep();
+    present.enable();
+    present.postWakeScan(true);
+    assert(present.attempts == 1 && present.connected && present.errors == 0);
+
+    WakeReconnect absent;
+    absent.connectAuthorized();
+    absent.sleep();
+    absent.enable();
+    absent.postWakeScan(false);
+    assert(absent.attempts == 0 && !absent.connected && absent.errors == 0);
+
+    WakeReconnect manual;
+    manual.connectAuthorized();
+    manual.disconnect("interface-disabled");
+    manual.enable();
+    manual.postWakeScan(true);
+    assert(manual.attempts == 0 && !manual.connected && !manual.candidate);
+
     Lifecycle interfaceCycle;
     interfaceCycle.disableInterface();
     assert(!interfaceCycle.interfaceEnabled);
